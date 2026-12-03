@@ -682,25 +682,25 @@ export function chart(canvas, series, opts = {}) {
     g.setLineDash([]);
   }
   const top = (opts.dot ? 8 : 4) * dpr;
-  for (const s of series) {
-    const d = s.data;
-    if (d.length < 2) continue;
-    const max = s.max || 1;
-    const step = w / (HIST - 1);
+  const step = w / (HIST - 1);
+  const drawn = series.filter((s) => s.data.length >= 2);
+  // one series' path: a curve (smooth) or a polyline from its first sample to the newest on the right edge
+  const trace = (s) => {
+    const d = s.data, max = s.max || 1;
     const x0 = w - (d.length - 1) * step;
     const y = (v) => hh - (Math.min(v, max) / max) * (hh - top);
     g.beginPath();
     g.moveTo(x0, y(d[0]));
     for (let i = 1; i < d.length; i++) {
       const x = x0 + i * step;
-      if (opts.smooth) { const px = x - step, mx = px + step / 2; g.bezierCurveTo(mx, y(d[i - 1]), mx, y(d[i]), x, y(d[i])); }
+      if (opts.smooth) { const mx = x - step / 2; g.bezierCurveTo(mx, y(d[i - 1]), mx, y(d[i]), x, y(d[i])); }
       else g.lineTo(x, y(d[i]));
     }
-    g.lineWidth = (bold ? 2.6 : opts.smooth ? 2 : 1.6) * dpr;
-    g.strokeStyle = s.color;
-    g.lineJoin = 'round';
-    g.lineCap = 'round';
-    g.stroke();
+    return { x0, y };
+  };
+  // every shaded area first, so a higher series cannot paint over another series' line
+  for (const s of drawn) {
+    const { x0 } = trace(s);
     g.lineTo(w, hh);
     g.lineTo(x0, hh);
     g.closePath();
@@ -709,8 +709,17 @@ export function chart(canvas, series, opts = {}) {
     grad.addColorStop(1, s.color + '00');
     g.fillStyle = grad;
     g.fill();
+  }
+  // then the lines, and the dot on each newest value
+  for (const s of drawn) {
+    const { y } = trace(s);
+    g.lineWidth = (bold ? 2.6 : opts.smooth ? 2 : 1.6) * dpr;
+    g.strokeStyle = s.color;
+    g.lineJoin = 'round';
+    g.lineCap = 'round';
+    g.stroke();
     if (opts.dot) {
-      const cx = w - 5 * dpr, cy = y(d[d.length - 1]);
+      const cx = w - 5 * dpr, cy = y(s.data[s.data.length - 1]);
       g.fillStyle = s.color + '40'; g.beginPath(); g.arc(cx, cy, 7 * dpr, 0, Math.PI * 2); g.fill();
       g.fillStyle = s.color; g.beginPath(); g.arc(cx, cy, 3.5 * dpr, 0, Math.PI * 2); g.fill();
     }

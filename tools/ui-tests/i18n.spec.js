@@ -558,8 +558,8 @@ test('the idle media widget uses the Arabic no-audio label', async ({ page }) =>
   await expect(page.locator('.w-media')).toBeVisible();
   const label = await page.evaluate(async () => {
     const main = await import('/panel/main.js');
-    main.D.state = { ...main.D.state, media: null, mediaSessions: [] }; // no player at all (our card falls back to another open one)
-    main.emit('state');
+    main.D.state = { ...main.D.state, mediaSessions: [] }; // no other player for the carousel to fall back to
+    main.setMediaState(null); // the widget reads the panel's merged song, not D.state.media (that stays the agent's, see main.js)
     return document.querySelector('.w-media .m-title').textContent;
   });
   expect(label).toBe('لا يوجد صوت');

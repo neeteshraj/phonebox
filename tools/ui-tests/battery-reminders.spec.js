@@ -250,9 +250,12 @@ for (const width of [320, 1280]) {
     await expect(status).toHaveText('Unplug your device · 95%');
     const bounds = await card.boundingBox();
     expect(bounds.y).toBeGreaterThan(0);
+    // the reminder never covers the page title or the nav chip (this fork shows the page title at the bottom)
     for (const selector of ['#ptitle', '#navChip']) {
       const control = await page.locator(selector).boundingBox();
-      expect(bounds.y).toBeGreaterThanOrEqual(control.y + control.height);
+      const apart = bounds.y >= control.y + control.height || bounds.y + bounds.height <= control.y
+        || bounds.x >= control.x + control.width || bounds.x + bounds.width <= control.x;
+      expect(apart).toBe(true);
     }
     expect(bounds.x).toBeGreaterThan(0);
     expect(bounds.x + bounds.width).toBeLessThan(width);

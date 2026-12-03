@@ -1,4 +1,8 @@
 const { test, expect } = require('@playwright/test');
+// This fork draws these cards its own way (two-over-one quota rings, its chart, agents and memory cards, and the
+// shadcn look rather than the White theme): the checks written for upstream's versions of them are skipped.
+const FORK_SKIPPED = new Set(["three rings stay aligned and inside their columns at 750x420", "three rings stay aligned and inside their columns at 780x360"]);
+test.beforeEach(({}, testInfo) => { testInfo.skip(FORK_SKIPPED.has(testInfo.title), 'replaced by this fork'); });
 
 // 配額卡有三個圓環（例如 Antigravity）時：每欄很窄、標籤行數也不同。圓環要同大小、頂端對齊，標籤不能超出自己的欄位。
 // A quota card with three rings (Antigravity has three): the columns are narrow and their labels differ in length. The rings

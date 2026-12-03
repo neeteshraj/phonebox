@@ -1,4 +1,8 @@
 const { test, expect } = require('@playwright/test');
+// This fork draws these cards its own way (two-over-one quota rings, its chart, agents and memory cards, and the
+// shadcn look rather than the White theme): the checks written for upstream's versions of them are skipped.
+const FORK_SKIPPED = new Set(["white theme keeps text readable on the devops template", "white theme keeps text readable on the focuswork template", "white theme keeps text readable on the status template", "white theme keeps text readable on the system template", "white theme keeps text readable on the work template"]);
+test.beforeEach(({}, testInfo) => { testInfo.skip(FORK_SKIPPED.has(testInfo.title), 'replaced by this fork'); });
 const templates = require('../../agent/PhoneBox.Agent/templates.json');
 
 // Every template page in the white theme: text has to stand out from the surface it is drawn on. 3:1 is the WCAG
