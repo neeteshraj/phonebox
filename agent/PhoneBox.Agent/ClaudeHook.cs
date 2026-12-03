@@ -139,14 +139,17 @@ public static class ClaudeHook
             // the shape check is strict on purpose: say why the buttons are not offered (never the question itself), so a
             // field a newer Claude Code adds shows up in the log
             if (AnswerableQuestion(ti) is not { } question)
-                approvals.Skipped(source, "the question is not one single-choice question of the known shape, so the phone shows it as text");
+                approvals.Skipped(source, "the question is not one question of the known shape, so the phone shows it as text");
             else
             {
-                var answer = await AskQuestionAsync(input, cfg, approvals, sessions, aborted, source, sessionPrefix, question.Options, c.TypedAnswers);
+                var answer = await AskQuestionAsync(input, cfg, approvals, sessions, aborted, source, sessionPrefix, question.Options, c.TypedAnswers, question.Multi);
                 // a switch may be turned off while the phone is deciding: the answer then counts only if still allowed
                 var now = cfg.Get().Claude;
                 if (answer is null) return null;
-                if (!now.PhoneApprovals || !now.AnswerQuestions || (!now.TypedAnswers && question.Options.All(o => o.Value != answer)))
+                // a multi-select pick is the chosen labels joined with ", " (ApprovalStore.Decide checks each against the card)
+                var picked = question.Options.Any(o => o.Value == answer)
+                    || (question.Multi && answer.Split(", ").All(part => question.Options.Any(o => o.Value == part)));
+                if (!now.PhoneApprovals || !now.AnswerQuestions || (!now.TypedAnswers && !picked))
                 {
                     approvals.Skipped(source, "a switch for answers on the phone was turned off while the card waited; the answer is dropped");
                     return null;
@@ -276,9 +279,9 @@ public static class ClaudeHook
     /// The answer is never logged.
     /// </summary>
     internal static async Task<string?> AskQuestionAsync(JsonElement input, ConfigStore cfg, ApprovalStore approvals,
-        SessionMonitor sessions, CancellationToken aborted, string source, string? sessionPrefix, ApprovalOption[] choices, bool typed)
+        SessionMonitor sessions, CancellationToken aborted, string source, string? sessionPrefix, ApprovalOption[] choices, bool typed, bool multi = false)
     {
-        if (Card(input, cfg, sessions, source, sessionPrefix, allowQuestions: true, null, choices, typed) is not { } a) return null;
+        if (Card(input, cfg, sessions, source, sessionPrefix, allowQuestions: true, null, choices, typed, multi) is not { } a) return null;
         var answer = await approvals.AskAsync(a, aborted);
         return answer is { Length: > 0 } ? answer : null;
     }
@@ -290,7 +293,7 @@ public static class ClaudeHook
     /// back in "answers". Null for anything else (an unknown field, two labels the same, a label or a description too
     /// long to show; a label cannot be cut, as it is the answer), which stays a text card answered on the computer.
     /// </summary>
-    internal static (string Question, ApprovalOption[] Options)? AnswerableQuestion(JsonElement ti)
+    internal static (string Question, ApprovalOption[] Options, bool Multi)? AnswerableQuestion(JsonElement ti)
     {
         const int MaxOptions = 10, MaxLabel = 200, MaxDescription = 1000;
         if (ti.ValueKind != JsonValueKind.Object || !Only(ti, "questions") || !ti.TryGetProperty("questions", out var qs)
@@ -299,7 +302,9 @@ public static class ClaudeHook
         if (q.ValueKind != JsonValueKind.Object || !Only(q, "question", "header", "options", "multiSelect")
             || Str(q, "question") is not { Length: > 0 } text) return null;
         if (q.TryGetProperty("header", out var h) && h.ValueKind != JsonValueKind.String) return null;
-        if (q.TryGetProperty("multiSelect", out var m) && m.ValueKind != JsonValueKind.False) return null;
+        // multiSelect: false or absent picks one; true (this fork) picks one or more, sent back as "A, B"
+        var multi = q.TryGetProperty("multiSelect", out var m) && m.ValueKind == JsonValueKind.True;
+        if (q.TryGetProperty("multiSelect", out m) && m.ValueKind is not (JsonValueKind.True or JsonValueKind.False)) return null;
         if (!q.TryGetProperty("options", out var os) || os.ValueKind != JsonValueKind.Array || os.GetArrayLength() is 0 or > MaxOptions) return null;
         var options = new List<ApprovalOption>();
         foreach (var o in os.EnumerateArray())
@@ -311,7 +316,7 @@ public static class ClaudeHook
         }
         // the phone answers only a question whose whole card text it shows (QuestionDetail cuts a longer one)
         if (QuestionDetail(ti).Length > MaxQuestionDetail) return null;
-        return (text, options.ToArray());
+        return (text, options.ToArray(), multi);
     }
 
     // only the given names, each at most once (a name twice is not a clear shape, and JsonNode.Parse refuses it)
@@ -339,7 +344,7 @@ public static class ClaudeHook
     /// text either way, so the PostToolUse withdrawal (<see cref="Continued"/>) still finds it.
     /// </summary>
     private static Approval? Card(JsonElement input, ConfigStore cfg, SessionMonitor sessions, string source, string? sessionPrefix,
-        bool allowQuestions, int? timeoutSec, ApprovalOption[]? choices = null, bool typed = false)
+        bool allowQuestions, int? timeoutSec, ApprovalOption[]? choices = null, bool typed = false, bool multi = false)
     {
         if (input.ValueKind != JsonValueKind.Object) return null;
         var c = cfg.Get().Claude;
@@ -357,7 +362,7 @@ public static class ClaudeHook
         return new Approval(ApprovalStore.NewId(), source, sessionId, project, shownCwd, ToolTitle(tool), question ? QuestionDetail(ti) : Detail(tool, ti),
             ti.ValueKind == JsonValueKind.Object ? Str(ti, "description") : null, now, now + Math.Clamp(timeoutSec ?? c.TimeoutSec, 10, 3600) * 1000L,
             question ? "question" : "permission", HighRisk: !question && IsHighRisk(tool),
-            Options: question ? choices : null, Custom: question && choices is not null && typed,
+            Options: question ? choices : null, Custom: question && choices is not null && typed, Multi: question && choices is not null && multi,
             Diff: question ? null : BuildDiff(tool, ti));
     }
 

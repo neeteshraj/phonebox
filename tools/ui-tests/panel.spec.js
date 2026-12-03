@@ -967,3 +967,34 @@ test('a gauge keeps its ring while the value does not change, and redraws it whe
   });
   expect(r).toEqual({ same: true, redrawn: true, rings: 1, offset: '66.0' });
 });
+
+test('a multi-select question takes several picks on the phone and sends them together', async ({ page }) => {
+  await page.goto('/panel/');
+  await expect(page.locator('.w').first()).toBeVisible();
+  await page.evaluate(() => {
+    // the answer's request, as the panel sends it
+    const real = window.fetch;
+    window.__sent = [];
+    window.fetch = (u, o) => { if (String(u).includes('/approvals/')) window.__sent.push(String(u)); return real(u, o); };
+    window.PhoneBoxDemo.ask({ kind: 'question', tool: 'Claude has a question', detail: 'Extras: Which extras?', project: 'demo', multi: true,
+      options: [{ value: 'Tests', label: 'Tests', description: 'xUnit' }, { value: 'Docs', label: 'Docs' }, { value: 'Lint', label: 'Lint' }] }, false);
+  });
+  const choices = page.locator('#apChoices .ap-opt:not(.ap-multi-send)');
+  const send = page.locator('#apChoices .ap-multi-send');
+  await expect(choices).toHaveCount(3);
+  await expect(send).not.toHaveClass(/ready/);
+  await send.click(); // nothing picked: nothing is sent
+  await choices.nth(0).click();
+  await choices.nth(2).click();
+  await expect(choices.nth(0)).toHaveAttribute('aria-pressed', 'true');
+  await expect(send).toHaveClass(/ready/);
+  await expect(send).toContainText('2');
+  await choices.nth(2).click(); // off again
+  await choices.nth(2).click(); // and on
+  await send.click();
+  await expect.poll(() => page.evaluate(() => window.__sent.length)).toBe(1);
+  const url = await page.evaluate(() => window.__sent[0]);
+  expect(url).toContain('decision=answers');
+  expect(decodeURIComponent(url.split('value=')[1])).toBe('Tests\nLint');
+  await expect(page.locator('#toast')).toContainText('Tests, Lint');
+});

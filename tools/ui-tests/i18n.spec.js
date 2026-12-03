@@ -111,7 +111,7 @@ test('every translated key is really translated, and the rest fall back to Engli
     const en = S.en;
     // this fork's own keys are translated only where they were added (de, tr, el, vi …); elsewhere they fall back to English
     const FORK = new Set(['panel.allowSession', 'panel.allowedSession', 'sess.promptPlaceholder', 'sess.send', 'sess.stop', 'sess.busyNow', 'sess.promptsOff',
-      's.display.theme.material', 's.display.theme.shadcn', 's.claude.phonePrompts', 's.remote.title', 's.remote.enabled', 's.remote.hint']);
+      's.display.theme.material', 's.display.theme.shadcn', 's.claude.phonePrompts', 's.remote.title', 's.remote.enabled', 's.remote.hint', 'panel.pickSome']);
     const gaps = I18n.LANGUAGES.flatMap(({ code: lang }) =>
       lang === 'en' ? [] : Object.keys(en)
         .filter((k) => !FORK.has(k) && (typeof S[lang]?.[k] !== 'string' || !S[lang][k].trim()))
@@ -149,7 +149,7 @@ test(`the ${lang} dictionary is complete`, async ({ page }) => {
   await page.goto('/panel/');
   const gaps = await page.evaluate((lang) => {
     const S = window.PhoneBoxI18n.STRINGS;
-    const FORK = /^(panel\.allowSession|panel\.allowedSession|sess\.(promptPlaceholder|send|stop|busyNow|promptsOff)|s\.display\.theme\.(material|shadcn)|s\.claude\.phonePrompts|s\.remote\.)/; // this fork's English-only keys
+    const FORK = /^(panel\.allowSession|panel\.allowedSession|sess\.(promptPlaceholder|send|stop|busyNow|promptsOff)|s\.display\.theme\.(material|shadcn)|s\.claude\.phonePrompts|s\.remote\.|panel\.pickSome)/; // this fork's English-only keys
     return Object.keys(S.en).filter((k) => !(k in S[lang]) && !FORK.test(k));
   }, lang);
   expect(gaps).toEqual([]);

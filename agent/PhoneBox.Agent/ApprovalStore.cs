@@ -21,10 +21,12 @@ namespace PhoneBox.Agent;
 /// <param name="Reply">A question that is a reply to a finished Claude Code turn (Reply from the phone): besides the
 /// typed answer it takes "skip" (Done), which ends the turn at once, and the phone does not point to the terminal.</param>
 /// <param name="Diff">For file edits: what changes, for the phone to show as a diff.</param>
+/// <param name="Multi">A question whose choices can be picked together (multiSelect): it takes "answers", one or more of its
+/// choices, one per line.</param>
 public sealed record Approval(string Id, string Source, string Session, string Project, string Cwd, string Tool, string Detail,
     string? Description, long CreatedAt, long ExpiresAt, string Kind = "permission",
     ApprovalOption[]? Options = null, bool Custom = false, bool Always = false,
-    long AlwaysNotBefore = 0, string? AlwaysPattern = null, bool HighRisk = false, bool Reply = false,
+    long AlwaysNotBefore = 0, string? AlwaysPattern = null, bool HighRisk = false, bool Reply = false, bool Multi = false,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] ApprovalDiff? Diff = null)
 {
     /// <summary>"allow-session" is offered for Claude Code's permission prompts only (its hook can add a session rule).</summary>
@@ -139,6 +141,9 @@ public sealed class ApprovalStore(PushStore events, ILogger<ApprovalStore> log)
             else if (decision == "answer" && raw.Length > 0
                 && a.Options is { Length: > 0 } opts && Array.Find(opts, o => o.Value == raw) is { } hit)
                 result = hit.Value;
+            else if (decision == "answers" && a.Multi && a.Options is { Length: > 0 } many
+                && raw.Split('\n') is { Length: > 0 } picks && picks.All(x => Array.Exists(many, o => o.Value == x)) && picks.Distinct().Count() == picks.Length)
+                result = string.Join(", ", many.Where(o => picks.Contains(o.Value)).Select(o => o.Value)); // in the card's order
             else if (decision == "answer" && a.Custom && Typed(raw) is { Length: > 0 } typed)
                 result = typed; // a typed answer — also one that is not among the card's choices; blank is no answer
             else result = null;

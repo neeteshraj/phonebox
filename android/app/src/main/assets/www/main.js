@@ -1879,9 +1879,36 @@ function renderChoices(a) {
     label.textContent = o.label || o.value || '';
     b.appendChild(label);
     if (o.description) { const d = document.createElement('small'); d.textContent = o.description; b.appendChild(d); }
-    b.addEventListener('click', () => decide('answer', o.value, o.label || o.value));
+    if (a.multi) {
+      // several can be picked: each tap turns a choice on or off, and Send answers with the ones that are on
+      b.setAttribute('aria-pressed', 'false');
+      b.addEventListener('click', () => {
+        const on = !b.classList.contains('on');
+        b.classList.toggle('on', on);
+        b.setAttribute('aria-pressed', String(on));
+        haptic();
+        paintSend();
+      });
+    } else b.addEventListener('click', () => decide('answer', o.value, o.label || o.value));
+    b.dataset.value = o.value;
     return b;
   }));
+  if (!a.multi || !options.length) return;
+  const send = document.createElement('button');
+  send.type = 'button';
+  send.className = 'ap-opt ap-multi-send';
+  const picks = () => [...wrap.querySelectorAll('.ap-opt.on')].map((x) => x.dataset.value);
+  const paintSend = () => {
+    const n = picks().length;
+    send.textContent = n ? `${t('panel.answerSend')} · ${n}` : t('panel.pickSome');
+    send.classList.toggle('ready', n > 0);
+  };
+  send.addEventListener('click', () => {
+    const p = picks();
+    if (p.length) decide('answers', p.join('\n'), p.join(', '));
+  });
+  wrap.append(send);
+  paintSend();
 }
 
 // Allow always arms after the configured seconds (Settings › General › OpenCode prompts); the seconds show on the
@@ -1979,12 +2006,12 @@ export async function decide(decision, value, label) {
   let accepted = false;
   try {
     // an answer carries its value as a second parameter; allow / always / deny / skip are plain flags
-    const q = value === undefined ? `decision=${decision}` : `decision=answer&value=${encodeURIComponent(value)}`;
+    const q = value === undefined ? `decision=${decision}` : `decision=${decision === 'answers' ? 'answers' : 'answer'}&value=${encodeURIComponent(value)}`;
     await api(`/approvals/${encodeURIComponent(a.id)}?${q}`, 'POST', 4000);
     accepted = true;
     if (decision === 'skip') { if (!a.reply) toast(t('panel.questionWaiting'), 'warn'); }
     else if (decision === 'allow-session') toast(t('panel.allowedSession', { tool: a.tool }), 'ok');
-    else if (decision === 'answer') toast(t('panel.answered', { answer: label || value || '' }), 'ok');
+    else if (decision === 'answer' || decision === 'answers') toast(t('panel.answered', { answer: label || value || '' }), 'ok');
     else toast(t(decision === 'allow' ? 'panel.allowedTool' : decision === 'always' ? 'panel.allowedAlways' : 'panel.deniedTool', { tool: a.tool }), decision === 'deny' ? 'err' : 'ok');
   } catch (_) { toast(t('panel.alreadyAnswered'), 'warn'); }
   finally { submitting.delete(a.id); }

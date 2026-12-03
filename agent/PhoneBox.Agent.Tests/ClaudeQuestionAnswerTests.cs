@@ -92,7 +92,6 @@ public sealed class ClaudeQuestionAnswerTests : IDisposable
     [InlineData("""{"questions":[]}""")]
     [InlineData("""{"questions":"nope"}""")]
     [InlineData("""{"questions":[{"question":"A?","options":[{"label":"x"}]},{"question":"B?","options":[{"label":"y"}]}]}""")] // two questions
-    [InlineData("""{"questions":[{"question":"Which extras?","multiSelect":true,"options":[{"label":"Tests"}]}]}""")]
     [InlineData("""{"questions":[{"question":"Q?","multiSelect":"false","options":[{"label":"x"}]}]}""")]
     [InlineData("""{"questions":[{"question":"Q?","options":[{"label":"x"}]}],"metadata":{}}""")] // an unknown field
     [InlineData("""{"questions":[{"question":"Q?","options":[{"label":"x"}]}],"answers":{"Q?":"x"}}""")]
@@ -154,6 +153,46 @@ public sealed class ClaudeQuestionAnswerTests : IDisposable
         Assert.False(card.Custom);
         Assert.True(store.Decide(card.Id, "skip")); // Got it, as today
         Assert.Null(await asking);
+    }
+
+    private const string ManyQuestion = """
+        {"questions":[{"header":"Extras","question":"Which extras?","multiSelect":true,
+          "options":[{"label":"Tests","description":"xUnit"},{"label":"Docs"},{"label":"Lint"}]}]}
+        """;
+
+    // this fork: a multi-select question is answered on the phone too; the picks go back as "A, B" in the card's order
+    [Fact]
+    public async Task SeveralPickedChoicesAnswerAMultiSelectQuestion()
+    {
+        var q = ClaudeHook.AnswerableQuestion(Json(ManyQuestion));
+        Assert.True(q!.Value.Multi);
+        Assert.False(ClaudeHook.AnswerableQuestion(Json(OneQuestion))!.Value.Multi);
+
+        var store = Store();
+        var asking = ClaudeHook.HandleAsync(Request(ManyQuestion), Config(answerQuestions: true), store, Sessions(), CancellationToken.None);
+        var card = await CardAsync(store);
+        Assert.True(card.Multi);
+        Assert.Equal(new[] { "Tests", "Docs", "Lint" }, card.Options!.Select(o => o.Value));
+        Assert.False(store.Decide(card.Id, "answers", "Tests\nSvelte"));  // a pick that is not on the card
+        Assert.False(store.Decide(card.Id, "answers", "Tests\nTests"));   // the same pick twice
+        Assert.False(store.Decide(card.Id, "answers", ""));               // nothing picked
+        Assert.True(store.Decide(card.Id, "answers", "Lint\nTests"));
+
+        var decision = Decision(await asking);
+        Assert.Equal("allow", decision.GetProperty("behavior").GetString());
+        Assert.Equal("Tests, Lint", decision.GetProperty("updatedInput").GetProperty("answers").GetProperty("Which extras?").GetString());
+    }
+
+    [Fact]
+    public async Task ASingleChoiceCardDoesNotTakeSeveralAnswers()
+    {
+        var store = Store();
+        var asking = ClaudeHook.HandleAsync(Request(OneQuestion), Config(answerQuestions: true), store, Sessions(), CancellationToken.None);
+        var card = await CardAsync(store);
+        Assert.False(card.Multi);
+        Assert.False(store.Decide(card.Id, "answers", "React\nVue"));
+        Assert.True(store.Decide(card.Id, "answer", "Vue"));
+        await asking;
     }
 
     [Fact]
