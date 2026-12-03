@@ -31,7 +31,8 @@ public static class Shortcuts
     }
 
     /// <returns>An error message, or null on success.</returns>
-    public static string? Run(AgentConfig cfg, string id, ILogger log, PushStore? push = null, AudioControl? audio = null, bool hold = false)
+    /// <param name="number">A number for a key that takes one (see <see cref="ShortcutValues"/>); only a checked value gets here.</param>
+    public static string? Run(AgentConfig cfg, string id, ILogger log, PushStore? push = null, AudioControl? audio = null, bool hold = false, CheckedValue? number = null)
     {
         var sc = cfg.Shortcuts.FirstOrDefault(s => s.Id == id);
         if (sc is null) return $"no such shortcut: {id}";
@@ -39,14 +40,16 @@ public static class Shortcuts
         if (hold)
         {
             if (sc.LongPress is null || cfg.Shortcuts.FirstOrDefault(s => s.Id == sc.LongPress) is not { } held) return $"shortcut {id} has no long press";
+            if (number is not null) return "a long press takes no value";
             sc = held;
         }
-        return RunCore(cfg, sc, log, push, audio, 0);
+        return RunCore(cfg, sc, log, push, audio, 0, number);
     }
 
-    private static string? RunCore(AgentConfig? cfg, Shortcut sc, ILogger log, PushStore? push, AudioControl? audio, int depth)
+    private static string? RunCore(AgentConfig? cfg, Shortcut sc, ILogger log, PushStore? push, AudioControl? audio, int depth, CheckedValue? number = null)
     {
-        if (!sc.Toggle) return Execute(sc, log, cfg, depth, push, audio);
+        if (!sc.Toggle) return Execute(sc, log, cfg, depth, push, audio, number);
+        if (number is not null) return "an on / off key takes no value";
         var on = State(sc, push, audio) ?? false;
         var target = on && sc.OffCmd is not null ? new Shortcut { Label = sc.Label, Cmd = sc.OffCmd, Args = sc.OffArgs, Cwd = sc.Cwd } : sc;
         var err = Execute(target, log, cfg, depth, push, audio);
@@ -134,11 +137,29 @@ public static class Shortcuts
         return err;
     }
 
-    /// <summary>Whether the value pushed to /api/push/{key} is on: true, a number other than 0, or text other than 0 / false / off / no.</summary>
+    /// <summary>
+    /// Whether the value pushed to /api/push/{key} is on: true, a number other than 0, or text other than 0 / false / off / no.
+    /// "key=value" asks instead whether the key holds that value (letter case and surrounding spaces aside), so one pushed
+    /// value, such as a keyboard layout, can light one of several keys. Push keys cannot contain "=", so a plain key keeps
+    /// its meaning.
+    /// </summary>
     internal static bool PushIsOn(PushStore? push, string key)
     {
-        if (push?.Snapshot().TryGetValue(key, out var item) != true) return false;
+        string? want = null;
+        if (key.IndexOf('=') is var eq and >= 0) { want = key[(eq + 1)..].Trim(); key = key[..eq]; }
+        if (push?.Snapshot().TryGetValue(key.Trim(), out var item) != true) return false;
         var d = item!.Data;
+        if (want is not null)
+        {
+            if (d.ValueKind == System.Text.Json.JsonValueKind.Object && d.TryGetProperty("value", out var v)) d = v;
+            return PushEquals(d, want);
+        }
+        return DataIsOn(d);
+    }
+
+    /// <summary>Whether a pushed value already read is on, by the rule of <see cref="PushIsOn"/> for a plain key.</summary>
+    internal static bool DataIsOn(System.Text.Json.JsonElement d)
+    {
         if (d.ValueKind == System.Text.Json.JsonValueKind.Object && d.TryGetProperty("value", out var v)) d = v;
         return d.ValueKind switch
         {
@@ -147,6 +168,27 @@ public static class Shortcuts
             System.Text.Json.JsonValueKind.String => d.GetString() is { Length: > 0 } t && t.ToLowerInvariant() is not ("0" or "false" or "off" or "no"),
             _ => false,
         };
+    }
+
+    /// <summary>A pushed text, number or true / false compared with the wanted value: "RU" matches "ru", "2" matches 2.0.</summary>
+    private static bool PushEquals(System.Text.Json.JsonElement d, string want) => d.ValueKind switch
+    {
+        System.Text.Json.JsonValueKind.String => string.Equals(d.GetString()?.Trim(), want, StringComparison.OrdinalIgnoreCase),
+        System.Text.Json.JsonValueKind.Number => JsonNumber(want) is { } n && System.Text.Json.JsonElement.DeepEquals(d, n),
+        System.Text.Json.JsonValueKind.True => want.Equals("true", StringComparison.OrdinalIgnoreCase),
+        System.Text.Json.JsonValueKind.False => want.Equals("false", StringComparison.OrdinalIgnoreCase),
+        _ => false,
+    };
+
+    /// <summary>The wanted value as a JSON number, compared digit for digit (no rounding through double); null if it is none.</summary>
+    private static System.Text.Json.JsonElement? JsonNumber(string want)
+    {
+        try
+        {
+            using var doc = System.Text.Json.JsonDocument.Parse(want);
+            return doc.RootElement.ValueKind == System.Text.Json.JsonValueKind.Number ? doc.RootElement.Clone() : null;
+        }
+        catch (System.Text.Json.JsonException) { return null; }
     }
 
     /// <summary>Tests record what a shortcut would press or type instead of sending it to the computer.</summary>
@@ -217,10 +259,11 @@ public static class Shortcuts
     }
 
     /// <returns>An error message, or null on success.</returns>
-    public static string? Execute(Shortcut sc, ILogger log, AgentConfig? cfg = null, int depth = 0, PushStore? push = null, AudioControl? audio = null)
+    public static string? Execute(Shortcut sc, ILogger log, AgentConfig? cfg = null, int depth = 0, PushStore? push = null, AudioControl? audio = null, CheckedValue? number = null)
     {
         try
         {
+            if (number is not null && (sc.Value is null || !ShortcutValues.CanTake(sc))) throw new InvalidOperationException("this shortcut takes no value");
             switch (sc.Cmd)
             {
                 case "builtin:cycle":
@@ -295,7 +338,7 @@ public static class Shortcuts
 #else
                 case "builtin:monitor-off":
                     if (OperatingSystem.IsMacOS()) Unix("pmset", "displaysleepnow");
-                    else Unix("xset", "dpms", "force", "off");
+                    else MonitorOffLinux();
                     break;
                 case "builtin:mute":
                     // false: the output cannot be muted (macOS) or wpctl / pactl failed; a caller must not count it as done
@@ -303,7 +346,7 @@ public static class Shortcuts
                     break;
 #endif
                 default:
-                    Start(sc);
+                    Start(sc, number);
                     break;
             }
             log.LogInformation("shortcut: {Label}", sc.Label);
@@ -316,17 +359,50 @@ public static class Shortcuts
         }
     }
 
-    private static void Start(Shortcut sc)
+    /// <summary>A test sees what a key would start instead of starting it (per test: an AsyncLocal, so parallel tests don't mix).</summary>
+    internal static readonly AsyncLocal<Action<ProcessStartInfo>?> TestStart = new();
+
+    /// <summary>
+    /// What a key starts. A key without a range starts as it always did: through the shell, with its configured text.
+    /// A key with a range that names a program starts it directly, without the shell, with one argument each, and the
+    /// agent's own text for the checked number as an argument of its own (<see cref="ShortcutValues.Arguments"/>). A key
+    /// with a range that opens an address gets the number in place of {value} in the address. No text from a request
+    /// reaches either.
+    /// </summary>
+    internal static ProcessStartInfo StartInfo(Shortcut sc, CheckedValue? value)
     {
-        var psi = new ProcessStartInfo(Home(sc.Cmd), Home(sc.Args ?? "")) { UseShellExecute = true };
+        ProcessStartInfo psi;
+        if (sc.Value is null) psi = new ProcessStartInfo(Home(sc.Cmd), Home(sc.Args ?? "")) { UseShellExecute = true };
+        else if (ShortcutValues.Program(sc.Cmd, sc.Cwd) is { } program)
+        {
+            psi = new ProcessStartInfo(program) { UseShellExecute = false };
+            foreach (var arg in ShortcutValues.Arguments(sc.Args, value)) psi.ArgumentList.Add(Home(arg));
+        }
+        else
+        {
+            // checked as a program or an address a moment ago: if it is neither now (the file went away), fail rather than
+            // open it without the number
+            if (value is not null && !(ShortcutValues.IsAddress(sc.Cmd) && sc.Cmd.Contains(ShortcutValues.Placeholder, StringComparison.Ordinal)))
+                throw new InvalidOperationException("the shortcut's program is not there any more");
+            var address = sc.Cmd.Replace(ShortcutValues.Placeholder, value?.Text ?? "", StringComparison.Ordinal);
+            psi = new ProcessStartInfo(Home(address), Home(ShortcutValues.WithoutPlaceholder(sc.Args) ?? "")) { UseShellExecute = true };
+        }
         if (!string.IsNullOrEmpty(sc.Cwd)) psi.WorkingDirectory = Home(sc.Cwd);
+        return psi;
+    }
+
+    private static void Start(Shortcut sc, CheckedValue? value)
+    {
+        var psi = StartInfo(sc, value);
+        if (TestStart.Value is { } test) { test(psi); return; }
 #if WINDOWS
         LetTheNewWindowComeForward();
         try
         {
             Process.Start(psi);
         }
-        catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 2 /* not found */ && TerminalStandIns(sc.Cmd)
+        // a stand-in starts without arguments, so a key run with a number fails instead of dropping it
+        catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == 2 /* not found */ && value is null && TerminalStandIns(sc.Cmd)
             .Select(t => Path.Combine(Environment.SystemDirectory, t == "powershell.exe" ? @"WindowsPowerShell\v1.0\powershell.exe" : t))
             .FirstOrDefault(File.Exists) is { } alt)
         {
@@ -334,7 +410,7 @@ public static class Shortcuts
         }
 #else
         // a missing program does not throw here: .NET hands the name to xdg-open, which fails on its own
-        if (TerminalStandIns(sc.Cmd, Environment.GetEnvironmentVariable("TERMINAL")) is { Length: > 0 } alts && Sh.Which(sc.Cmd) is null
+        if (value is null && TerminalStandIns(sc.Cmd, Environment.GetEnvironmentVariable("TERMINAL")) is { Length: > 0 } alts && Sh.Which(sc.Cmd) is null
             && alts.Select(Sh.Which).FirstOrDefault(p => p is not null) is { } alt)
         {
             StartStandIn(alt, sc);
@@ -374,8 +450,31 @@ public static class Shortcuts
     };
 
     /// <summary>"~" at the start of a path means the home folder (Linux / macOS style).</summary>
-    private static string Home(string s) =>
+    internal static string Home(string s) =>
         s == "~" || s.StartsWith("~/") ? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) + s[1..] : s.Replace(" ~/", " " + Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) + "/");
+
+    /// <summary>
+    /// The commands that turn the screens off in this Linux session, in the order to try. XWayland has no DPMS
+    /// extension, so on Wayland <c>xset dpms force off</c> does nothing (and reported success): KDE Plasma turns them off
+    /// through <c>kscreen-doctor -platform wayland --dpms off</c>, GNOME through Mutter's PowerSaveMode property over D-Bus. Both turn the
+    /// screens back on at the next input. X11 keeps <c>xset</c>. Another Wayland desktop gets no command, so the key
+    /// reports that it can't instead of pretending.
+    /// </summary>
+    internal static IReadOnlyList<(string Tool, string[] Args)> LinuxMonitorOff(Func<string, string?> env)
+    {
+        var wayland = env("WAYLAND_DISPLAY") is { Length: > 0 }
+            || string.Equals(env("XDG_SESSION_TYPE"), "wayland", StringComparison.OrdinalIgnoreCase);
+        if (!wayland) return [("xset", ["dpms", "force", "off"])];
+        var desktops = (env("XDG_CURRENT_DESKTOP") ?? "").Split(':', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+        var commands = new List<(string, string[])>();
+        // -platform wayland: with an inherited QT_QPA_PLATFORM=xcb, kscreen-doctor would talk to XWayland, print "DPMS is
+        // only supported on Wayland" and still exit 0
+        if (desktops.Contains("KDE", StringComparer.OrdinalIgnoreCase)) commands.Add(("kscreen-doctor", ["-platform", "wayland", "--dpms", "off"]));
+        if (desktops.Contains("GNOME", StringComparer.OrdinalIgnoreCase))
+            commands.Add(("busctl", ["--user", "set-property", "org.gnome.Mutter.DisplayConfig", "/org/gnome/Mutter/DisplayConfig",
+                "org.gnome.Mutter.DisplayConfig", "PowerSaveMode", "i", "1"]));
+        return commands;
+    }
 
 #if WINDOWS
     /// <summary>
@@ -410,6 +509,16 @@ public static class Shortcuts
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern nint SendMessage(nint hWnd, uint msg, nint wParam, nint lParam);
     [DllImport("user32.dll")] private static extern bool DestroyWindow(nint hWnd);
 #else
+    private static void MonitorOffLinux()
+    {
+        var commands = LinuxMonitorOff(Environment.GetEnvironmentVariable);
+        foreach (var (tool, args) in commands)
+            if (Sh.Run(tool, args) is not null) return;
+        throw new InvalidOperationException(commands.Count == 0
+            ? "turning the screens off is supported on X11, KDE Plasma and GNOME; this Wayland desktop is not one of them"
+            : $"could not turn the screens off ({string.Join(", ", commands.Select(c => c.Tool))} failed or is not installed)");
+    }
+
     private static void Unix(string tool, params string[] args)
     {
         if (Sh.Run(tool, args) is null && Sh.Which(tool) is null) throw new InvalidOperationException($"{tool} is not installed");

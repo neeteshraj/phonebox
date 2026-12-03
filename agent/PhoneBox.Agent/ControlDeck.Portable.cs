@@ -8,7 +8,10 @@ namespace PhoneBox.Agent;
 internal sealed class PortableDeckNative(
     AudioControl audio,
     MediaMonitor media,
-    Func<bool, (string Kind, string Path)?>? findPlayer = null) : IDeckNative
+    Func<bool, (string Kind, string Path)?>? findPlayer = null,
+    PulseDeckAudio? pulse = null,
+    KdeBrightness? brightness = null,
+    Func<IReadOnlyList<string>, PortableDeckNative.Capture?>? captureStarter = null) : IDeckNative
 {
     private const long PlayerCacheTtlMs = 15_000;
     private readonly Lock _gate = new();
@@ -16,23 +19,46 @@ internal sealed class PortableDeckNative(
     private (long At, (string Kind, string Path)? Player)? _filePlayerCache;
     private (long At, (string Kind, string Path)? Player)? _streamPlayerCache;
 
-    /// <summary>The "default" master device, plus (macOS) each output by CoreAudio UID so the deck can switch outputs;
-    /// those carry no level of their own (CanControl false).</summary>
-    public DeckAudio Audio() => audio.Snapshot() is { } a ? new(true, null,
-        [new("default", "System output", "output", true, a.Volume, a.Muted, 0, 1, a.CanControl),
-         .. MacAudioProbe.Outputs().Select(o => new DeckDevice(o.Id, o.Name, "output", o.Current, 0, false, 0, 0, CanControl: false))], [])
+    /// <summary>
+    /// Every device and application stream on Linux (pactl); without that backend (macOS, Linux without pactl) the system
+    /// output's master volume only. Until pactl has answered once it may have no Pulse server to talk to (PipeWire without
+    /// pipewire-pulse), so the system output stays. Once it has, a failed listing is reported unavailable rather than
+    /// falling back to the system output: panic and "Mics off" must not take a list without microphones for the full one.
+    /// </summary>
+    public DeckAudio Audio() => pulse?.Read() is { } listed ? listed
+        : pulse is { HasAnswered: true } ? new(false, "The sound server did not answer (pactl)", [], [])
+        : audio.Snapshot() is { } a ? new(true, null,
+            [new("default", "System output", "output", true, a.Volume, a.Muted, 0, 1, a.CanControl),
+             // macOS: each output by CoreAudio UID so the deck can switch outputs; they carry no level of their own
+             .. (pulse is null ? MacAudioProbe.Outputs() : []).Select(o => new DeckDevice(o.Id, o.Name, "output", o.Current, 0, false, 0, 0, CanControl: false))], [])
         : new(false, "Audio backend is unavailable", [], []);
+    /// <summary>Push-to-talk's restore target: read fresh, not from the listing pactl keeps for a moment, so a mute another
+    /// application made just before the hold is not lost.</summary>
+    public bool? MicrophoneMuted(string id) =>
+        (pulse?.Read(fresh: true) ?? Audio()).Devices.FirstOrDefault(d => d.Id == id && d.Direction == "input")?.Muted;
     public bool Device(string id, int? volume, bool? muted, int? channel = null)
     {
+        // "default" is the synthetic system output only while pactl has not listed anything: a Pulse sink or source can
+        // itself be named "default", and once pactl has answered every id is one of its devices
+        if (pulse is not null && (id != "default" || pulse.Read() is not null || pulse.HasAnswered))
+            return pulse.Device(id, volume, muted, channel);
         if (id != "default" || channel is not null || audio.Current() is not { CanControl: true } current) return false;
         if (volume is { } v && !audio.SetVolume(v)) return false;
         return muted is not { } m || m == current.Muted || audio.ToggleMute();
     }
-    public bool Session(string id, int? volume, bool? muted) => false;
-    public bool DefaultDevice(string id, int? role = null) => id != "default" && MacAudioProbe.SetDefaultOutput(id);
-    public IReadOnlyList<DeckMonitor> Monitors() => OperatingSystem.IsMacOS()
-        ? MacSystem.Displays().Select(d => new DeckMonitor(d.Id, d.Name, d.Brightness, d.Width, d.Height, d.Hz)).ToList() : [];
-    public bool Brightness(string id, int value) => OperatingSystem.IsMacOS() && uint.TryParse(id, out var display) && MacSystem.SetBrightness(display, value);
+    public bool Session(string id, int? volume, bool? muted) => pulse?.Session(id, volume, muted) ?? false;
+    public bool DefaultDevice(string id, int? role = null) => pulse?.DefaultDevice(id, role)
+        ?? (OperatingSystem.IsMacOS() && id != "default" && MacAudioProbe.SetDefaultOutput(id));
+    /// <summary>With pactl talking to a sound server; pactl without one (PipeWire without pipewire-pulse) can't route.</summary>
+    public bool CanRouteApplications => pulse is not null && (pulse.HasAnswered || pulse.Read() is not null);
+    public int? RouteApplication(string application, string deviceId, CancellationToken ct = default) =>
+        pulse?.Route(application, deviceId, ct);
+    /// <summary>The Mac's displays (CoreGraphics / DisplayServices); KDE Plasma's (PowerDevil's brightness service); none elsewhere.</summary>
+    public IReadOnlyList<DeckMonitor> Monitors() => brightness is not null ? brightness.List()
+        : OperatingSystem.IsMacOS() ? MacSystem.Displays().Select(d => new DeckMonitor(d.Id, d.Name, d.Brightness, d.Width, d.Height, d.Hz)).ToList()
+        : [];
+    public bool Brightness(string id, int value) => brightness is not null ? brightness.Set(id, value)
+        : OperatingSystem.IsMacOS() && uint.TryParse(id, out var display) && MacSystem.SetBrightness(display, value);
     public IReadOnlyList<DeckItem> PowerPlans() => [];
     public Task<bool> PlatformAction(string kind, string target, string? argument, int value, CancellationToken ct) => Task.FromResult(false);
     public Task<IReadOnlyList<DeckMedia>> Media(CancellationToken ct) => Task.FromResult<IReadOnlyList<DeckMedia>>(media.Snapshot() is { } m
@@ -62,7 +88,7 @@ internal sealed class PortableDeckNative(
         }
         var player = ResolvePlayer(isStream) ?? throw new NotSupportedException("Install ffplay, mpv, or vlc for audio playback");
         var vol = Math.Clamp(volume, 0, 100);
-        var start = BuildStartInfo(player.Kind, player.Path, file, vol);
+        var start = BuildStartInfo(player.Kind, player.Path, file, vol, OutputSink(device));
 
         lock (_gate)
         {
@@ -138,7 +164,18 @@ internal sealed class PortableDeckNative(
         return null;
     }
 
-    internal static ProcessStartInfo BuildStartInfo(string kind, string executable, string target, int volume)
+    /// <summary>The Pulse sink to play on: the control's output when pactl lists it as an output right now, else null
+    /// (the default output, as before). Windows plays on the chosen device itself.</summary>
+    internal string? OutputSink(string? device) =>
+        // the listing decides, not the name: a Pulse sink may itself be called "default", while the synthetic system
+        // output of the same name exists only when pactl lists nothing (and then Read() is null)
+        pulse is not null && !string.IsNullOrWhiteSpace(device)
+        && pulse.Read()?.Devices.Any(d => d.Id == device && d.Direction == "output") == true ? device : null;
+
+    /// <summary>The player's command line. <paramref name="sink"/> (Linux) picks the output: PULSE_SINK for every
+    /// Pulse client (ffplay through SDL's Pulse driver, VLC's pulse output), and mpv's own --audio-device, which also
+    /// covers its PipeWire output.</summary>
+    internal static ProcessStartInfo BuildStartInfo(string kind, string executable, string target, int volume, string? sink = null)
     {
         var clamped = Math.Clamp(volume, 0, 100);
         var start = new ProcessStartInfo(executable)
@@ -153,10 +190,15 @@ internal sealed class PortableDeckNative(
         string[] args = kind switch
         {
             "ffplay" => ["-nodisp", "-autoexit", "-vn", "-sn", "-loglevel", "error", "-volume", clamped.ToString(CultureInfo.InvariantCulture), "-i", target],
-            "mpv" => ["--no-config", "--no-terminal", "--no-video", "--really-quiet", $"--volume={clamped.ToString(CultureInfo.InvariantCulture)}", "--", target],
+            "mpv" => ["--no-config", "--no-terminal", "--no-video", "--really-quiet", $"--volume={clamped.ToString(CultureInfo.InvariantCulture)}",
+                .. sink is null ? Array.Empty<string>() : ["--audio-device=pulse/" + sink], "--", target],
             "afplay" => ["-v", normalizedVolume, target],
-            _ => ["--intf", "dummy", "--no-one-instance", "--play-and-exit", "--no-video", "--quiet", $"--gain={normalizedVolume}", "--", target],
+            _ => ["--intf", "dummy", "--no-one-instance", "--play-and-exit", "--no-video", "--quiet", $"--gain={normalizedVolume}",
+                .. sink is null ? Array.Empty<string>() : ["--aout=pulse"], "--", target],
         };
+        if (sink is not null && kind != "afplay") start.Environment["PULSE_SINK"] = sink;
+        // SDL's PipeWire driver ignores PULSE_SINK, so ffplay with a chosen output uses SDL's Pulse driver
+        if (sink is not null && kind == "ffplay") start.Environment["SDL_AUDIODRIVER"] = "pulseaudio";
         foreach (var arg in args) start.ArgumentList.Add(arg);
         return start;
     }
@@ -169,8 +211,116 @@ internal sealed class PortableDeckNative(
 
     public IReadOnlyList<DeckItem> MidiPorts() => [];
     public void Midi(int port, string message, int value) => throw new NotSupportedException("Native MIDI requires Windows");
+    /// <summary>
+    /// Linux "Listen to PC audio": the default output's monitor through parec (PipeWire only, never moved or first
+    /// linked to a microphone), as 16-bit stereo PCM in 40 ms packets. Silence is not sent; a packet without data every
+    /// half second keeps the phone's player waiting, as on Windows. A slow phone gets the newest audio: as on Windows, a
+    /// small queue drops its oldest packet when full, so the delay can't build up. The capture is stopped as soon as the
+    /// phone leaves (the token), not when a read next returns. ControlDeck.Listen checks the opt-in and the widget first.
+    /// </summary>
     public async IAsyncEnumerable<DeckAudioPacket> Listen([System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
-    { await Task.CompletedTask; yield break; }
-    public void Dispose() => StopSound(null);
+    {
+        if (pulse?.DefaultMonitor() is not { } target || startCapture(ListenArgs(target.Monitor)) is not { } capture) yield break;
+        var stopped = 0;
+        void Stop() { if (Interlocked.Exchange(ref stopped, 1) == 0) capture.Stop(); }
+        // parec is killed when the phone leaves, which also ends a read that does not honour cancellation
+        using var leaving = ct.Register(Stop);
+        var queue = System.Threading.Channels.Channel.CreateBounded<(DeckAudioPacket Packet, long At)>(
+            new System.Threading.Channels.BoundedChannelOptions(ListenQueue) { FullMode = System.Threading.Channels.BoundedChannelFullMode.DropOldest, SingleReader = true, SingleWriter = true });
+        var reading = Task.Run(async () =>
+        {
+            try
+            {
+                var heard = Environment.TickCount64;
+                while (!ct.IsCancellationRequested)
+                {
+                    var buffer = new byte[ListenRate / 25 * 4]; // 40 ms of 16-bit stereo
+                    var filled = 0;
+                    while (filled < buffer.Length)
+                    {
+                        var n = await capture.Output.ReadAsync(buffer.AsMemory(filled), ct);
+                        if (n <= 0) return; // the output went away
+                        filled += n;
+                    }
+                    if (buffer.AsSpan().ContainsAnyExcept((byte)0)) { heard = Environment.TickCount64; queue.Writer.TryWrite((new(ListenRate, 2, 16, "Pcm", Convert.ToBase64String(buffer)), ListenClock())); }
+                    else if (Environment.TickCount64 - heard > 500) { heard = Environment.TickCount64; queue.Writer.TryWrite((new(ListenRate, 2, 16, "Pcm", null), ListenClock())); }
+                }
+            }
+            catch (Exception ex) when (ex is OperationCanceledException or IOException or ObjectDisposedException) { }
+            finally { queue.Writer.TryComplete(); }
+        }, CancellationToken.None);
+        try
+        {
+            await foreach (var (packet, at) in queue.Reader.ReadAllAsync(ct))
+            {
+                // a write that stalled through a silence: the heartbeats pushed out only some of the sound queued before
+                // it, and the phone plays whatever it gets, so sound older than a full queue is dropped rather than late
+                if (packet.Data is not null && ListenClock() - at > ListenMaxAgeMs) continue;
+                yield return packet;
+            }
+        }
+        finally
+        {
+            Stop();
+            try { await reading; } catch { }
+        }
+    }
+
+    /// <summary>Packets queued for a slow phone before the oldest is dropped (about half a second), as on Windows.</summary>
+    internal const int ListenQueue = 12;
+
+    /// <summary>The oldest sound sent: about what a full queue holds (12 packets of 40 ms).</summary>
+    internal const int ListenMaxAgeMs = 500;
+
+    /// <summary>When a packet was captured and when it is sent; a test moves it on.</summary>
+    internal Func<long> ListenClock { get; init; } = () => Environment.TickCount64;
+
+    internal const int ListenRate = 48000;
+
+    internal static IReadOnlyList<string> ListenArgs(string monitor) =>
+    [
+        "--raw", "--format=s16le", $"--rate={ListenRate}", "--channels=2", "--latency-msec=40",
+        "--client-name=PhoneBox", "--stream-name=PhoneBox listening",
+        "--property=node.dont-reconnect=true", "--property=node.dont-fallback=true", $"--device={monitor}",
+    ];
+
+    /// <summary>A running capture: its output and how to stop it.</summary>
+    internal sealed record Capture(Stream Output, Action Stop);
+
+    private readonly Func<IReadOnlyList<string>, Capture?> startCapture = captureStarter ?? StartParec;
+
+    private static Capture? StartParec(IReadOnlyList<string> args)
+    {
+        if (Sh.Which("parec") is not { } parec) return null;
+        var psi = new ProcessStartInfo(parec) { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, WorkingDirectory = AppPaths.NeutralCwd };
+        foreach (var a in args) psi.ArgumentList.Add(a);
+        Process? process;
+        // parec removed since it was found, or not startable: no capture, and Listen ends its stream as when unavailable
+        try { process = Process.Start(psi); }
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException) { return null; }
+        if (process is null) return null;
+        // stderr drained and dropped, not kept in memory; both pipes closed on Stop, since Process.Dispose leaves the
+        // streams it handed out open until they are collected
+        var output = process.StandardOutput.BaseStream;
+        var errors = process.StandardError.BaseStream;
+        _ = errors.CopyToAsync(Stream.Null).ContinueWith(t => _ = t.Exception, TaskScheduler.Default);
+        return new(output, () =>
+        {
+            try { if (!process.HasExited) process.Kill(); } catch { }
+            try { output.Dispose(); } catch { }
+            try { errors.Dispose(); } catch { }
+            process.Dispose();
+        });
+    }
+    public void WantLevels() => pulse?.WantLevels();
+    /// <summary>Linux with pactl: the last listing with the running meters' peaks (no pactl, no parec started here).
+    /// Without pactl: the system output, whose peak is not read.</summary>
+    public DeckAudio? Levels() => pulse is not null ? pulse.LevelsNow() : Audio();
+    public void DropLevels() => pulse?.DropLevels();
+    public void Dispose()
+    {
+        StopSound(null);
+        pulse?.Dispose();
+    }
 }
 #endif

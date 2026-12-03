@@ -88,6 +88,44 @@ public sealed class LyricsServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task AppleMusicsArtistAndAlbumInOneFieldAreSplit()
+    {
+        // Apple Music for Windows: "Artist — Album" as the artist, no album (#790)
+        var lrclib = new Lrclib(req => req.RequestUri!.AbsolutePath == "/api/get"
+            ? Json("""{"id":1,"trackName":"Problem Solver","artistName":"Glocky","duration":150,"instrumental":false,"plainLyrics":"one","syncedLyrics":"[00:01.00] one"}""")
+            : Json("[]"));
+        using var lyrics = new LyricsService(Config("lyrics"), NullLogger<LyricsService>.Instance, lrclib);
+        var found = await Ask(lyrics, Track("Problem Solver", "Glocky — Northside Melodies", "", 150_000));
+        Assert.Equal("ok", found.Status);
+        var asked = Assert.Single(lrclib.Asked);
+        Assert.Contains("artist_name=Glocky&", asked);
+        Assert.Contains("album_name=Northside%20Melodies", asked);
+        Assert.Null(LyricsService.SplitArtistAlbum("Simon & Garfunkel"));
+        Assert.Null(LyricsService.SplitArtistAlbum("Jay-Z—Kanye")); // no spaces: a name, not two fields
+        Assert.Null(LyricsService.SplitArtistAlbum(" — Album"));
+    }
+
+    [Fact]
+    public async Task AWholeArtistWithADashIsStillSearchedAndATitledTrackIsSplitToo()
+    {
+        // an artist whose own name has the dash: the exact lookup and the split searches miss, the whole field still searches
+        var lrclib = new Lrclib(req => req.RequestUri!.Query.Contains("artist_name=Earth%20%E2%80%94%20Wind")
+            ? Json(SearchHit) : req.RequestUri!.AbsolutePath == "/api/get" ? new HttpResponseMessage(System.Net.HttpStatusCode.NotFound) : Json("[]"));
+        using var lyrics = new LyricsService(Config("lyrics"), NullLogger<LyricsService>.Instance, lrclib);
+        Assert.Equal("ok", (await Ask(lyrics, Track("Song", "Earth — Wind", "", 200_000))).Status);
+        // with a bracketed note in the title, the whole field is searched without it too
+        using var bracketed = new LyricsService(Config("lyrics"), NullLogger<LyricsService>.Instance, lrclib);
+        Assert.Equal("ok", (await Ask(bracketed, Track("Song (Live)", "Earth — Wind", "", 200_000))).Status);
+        Assert.Contains(lrclib.Asked, a => a.Contains("track_name=Song&artist_name=Earth%20%E2%80%94%20Wind"));
+
+        // "Artist - Song" as the title: the field is split before the title is cleaned, so the album is still found
+        var exact = new Lrclib(req => Json("[]"));
+        using var titled = new LyricsService(Config("lyrics"), NullLogger<LyricsService>.Instance, exact);
+        await Ask(titled, Track("Glocky - Problem Solver", "Glocky — Northside Melodies", "", 150_000));
+        Assert.Contains(exact.Asked, a => a.Contains("album_name=Northside%20Melodies"));
+    }
+
+    [Fact]
     public async Task TheExactMatchIsUsedAndRememberedForTheSong()
     {
         var lrclib = new Lrclib(req => req.RequestUri!.AbsolutePath == "/api/get"
@@ -146,6 +184,170 @@ public sealed class LyricsServiceTests : IDisposable
         using var lyrics = new LyricsService(Config("lyrics"), NullLogger<LyricsService>.Instance, lrclib);
         Assert.Equal("notfound", (await Ask(lyrics, Track("Live Set", "Artist", "Album", 3_700_000))).Status);
         Assert.StartsWith("/api/search?", Assert.Single(lrclib.Asked));
+    }
+
+    private const string SearchHit = """[{"id":1,"duration":200,"instrumental":false,"plainLyrics":"found","syncedLyrics":"[00:01.00] found"}]""";
+
+    /// <summary>
+    /// The lyrics come from the search after the exact match failed, and LRCLIB is not left alone afterwards: another
+    /// song, asked at the same moment, still reaches it.
+    /// </summary>
+    private static async Task AssertFoundBySearchWithoutABackOff(LyricsService lyrics, List<string> asked)
+    {
+        var result = await Ask(lyrics, Track("Song", "Artist", "Album"));
+        Assert.Equal("ok", result.Status);
+        Assert.Equal("[00:01.00] found", result.Synced);
+        lock (asked)
+        {
+            Assert.Equal(2, asked.Count);
+            Assert.StartsWith("/api/get?", asked[0]);
+            Assert.StartsWith("/api/search?track_name=Song", asked[1]);
+        }
+        Assert.Equal("ok", (await Ask(lyrics, Track("Other", "Artist", "Album"))).Status);
+        lock (asked) Assert.Equal(4, asked.Count);
+    }
+
+    [Fact]
+    public async Task AServerErrorFromTheExactMatchFallsBackToTheSearchWithoutABackOff()
+    {
+        long now = 0;
+        var lrclib = new Lrclib(req => req.RequestUri!.AbsolutePath == "/api/get"
+            ? Json("oops", HttpStatusCode.ServiceUnavailable)
+            : Json(SearchHit));
+        using var lyrics = new LyricsService(Config("lyrics"), NullLogger<LyricsService>.Instance, lrclib, () => now);
+        await AssertFoundBySearchWithoutABackOff(lyrics, lrclib.Asked);
+    }
+
+    [Fact]
+    public async Task AnExactMatchThatTimesOutFallsBackToTheSearchWithoutABackOff()
+    {
+        long now = 0;
+        var asked = new List<string>();
+        var lrclib = new SlowLrclib(async req =>
+        {
+            lock (asked) asked.Add(req.RequestUri!.PathAndQuery);
+            if (req.RequestUri!.AbsolutePath != "/api/get") return Json(SearchHit);
+            // LRCLIB never answers the exact match; the wait ends as HttpClient's own timeout would (10 s is too long for
+            // a test), and HttpClient reports it as that timeout
+            using var timeout = new CancellationTokenSource(TimeSpan.FromMilliseconds(200));
+            await Task.Delay(Timeout.Infinite, timeout.Token);
+            return Json("{}");
+        });
+        using var lyrics = new LyricsService(Config("lyrics"), NullLogger<LyricsService>.Instance, lrclib, () => now);
+        await AssertFoundBySearchWithoutABackOff(lyrics, asked);
+    }
+
+    [Theory]
+    [InlineData(429, null)]   // asked too often
+    [InlineData(503, 600)]    // down, back in 10 minutes
+    [InlineData(503, 0)]      // down, with a Retry-After that asks for no wait at all: still a request to slow down
+    public async Task AnExactMatchAskedToSlowDownStopsTheLookupAndStartsTheBackOff(int status, int? retryAfterSeconds)
+    {
+        long now = 0;
+        var lrclib = new Lrclib(req =>
+        {
+            if (req.RequestUri!.AbsolutePath != "/api/get") return Json(SearchHit);
+            var res = Json("""{"message":"slow down"}""", (HttpStatusCode)status);
+            if (retryAfterSeconds is { } s) res.Headers.RetryAfter = new RetryConditionHeaderValue(TimeSpan.FromSeconds(s));
+            return res;
+        });
+        using var lyrics = new LyricsService(Config("lyrics"), NullLogger<LyricsService>.Instance, lrclib, () => now);
+        Assert.Equal("error", (await Ask(lyrics, Track("Song", "Artist", "Album"))).Status);
+        // the search is not tried
+        Assert.StartsWith("/api/get?", Assert.Single(lrclib.Asked));
+
+        // the back-off: the first step, or as long as Retry-After asks when that is longer
+        var backOff = Math.Max(LyricsService.FirstBackoffMs, (retryAfterSeconds ?? 0) * 1000L);
+        now = backOff - 1000;
+        Assert.Equal("error", (await Ask(lyrics, Track("Other", "Artist", "Album"))).Status);
+        Assert.Single(lrclib.Asked);
+        now = backOff + 1;
+        await Ask(lyrics, Track("Third", "Artist", "Album"));
+        Assert.Equal(2, lrclib.Asked.Count);
+    }
+
+    [Fact]
+    public async Task ANotFoundThatAsksToSlowDownStopsTheLookupToo()
+    {
+        var lrclib = new Lrclib(req =>
+        {
+            if (req.RequestUri!.AbsolutePath != "/api/get") return Json(SearchHit);
+            var res = Json("""{"message":"not found"}""", HttpStatusCode.NotFound);
+            res.Headers.RetryAfter = new RetryConditionHeaderValue(TimeSpan.FromSeconds(600));
+            return res;
+        });
+        using var lyrics = new LyricsService(Config("lyrics"), NullLogger<LyricsService>.Instance, lrclib, () => 0);
+        Assert.Equal("error", (await Ask(lyrics, Track("Song", "Artist", "Album"))).Status);
+        Assert.StartsWith("/api/get?", Assert.Single(lrclib.Asked)); // the search is not tried
+    }
+
+    [Fact]
+    public async Task ARefusalWhoseBodyBreaksOffIsStillARefusal()
+    {
+        var lrclib = new Lrclib(req =>
+        {
+            if (req.RequestUri!.AbsolutePath != "/api/get") return Json(SearchHit);
+            // a 429 whose body never arrives: the connection drops while it is read
+            return new HttpResponseMessage(HttpStatusCode.TooManyRequests) { Content = new StreamContent(new BrokenStream()) };
+        });
+        using var lyrics = new LyricsService(Config("lyrics"), NullLogger<LyricsService>.Instance, lrclib, () => 0);
+        Assert.Equal("error", (await Ask(lyrics, Track("Song", "Artist", "Album"))).Status);
+        Assert.StartsWith("/api/get?", Assert.Single(lrclib.Asked));
+    }
+
+    private sealed class BrokenStream : Stream
+    {
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => 0; set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => throw new IOException("connection reset");
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
+    [Fact]
+    public void QueriesDropTheBracketedExtrasAndTheExtraArtists()
+    {
+        // a player that names a translated title, a version note and three artists in one string: LRCLIB matches the
+        // track name as a whole, so only the bare form can be found
+        var queries = LyricsService.Queries(
+            "secret base ~君がくれたもの~ (秘密基地 ~你所给予之物~) (10 years after Ver.)",
+            "茅野愛衣 (かやの あい)/戸松遥 (とまつ はるか)/早見沙織 (はやみ さおり)").ToList();
+        Assert.Equal("secret base ~君がくれたもの~ (秘密基地 ~你所给予之物~) (10 years after Ver.)", queries[0].Title);
+        Assert.Equal("茅野愛衣 (かやの あい)/戸松遥 (とまつ はるか)/早見沙織 (はやみ さおり)", queries[0].Artist);
+        Assert.Contains(("secret base ~君がくれたもの~", "茅野愛衣"), queries);
+        Assert.Contains(("secret base ~君がくれたもの~", ""), queries);
+        // an ordinary title has one query, as before
+        Assert.Equal([("Song", "Artist")], LyricsService.Queries("Song", "Artist"));
+        // and an empty artist must not send the same search twice
+        var noArtist = LyricsService.Queries("Song (Mix)", "").ToList();
+        Assert.Equal(noArtist.Count, noArtist.Distinct().Count());
+        // an artist-only cleanup still falls back to the title alone when both artist-filtered searches miss
+        Assert.Contains(("Song", ""), LyricsService.Queries("Song", "A/B"));
+    }
+
+    [Fact]
+    public async Task ATitleWithBracketedExtrasIsSearchedWithoutThem()
+    {
+        var lrclib = new Lrclib(req =>
+        {
+            var q = Uri.UnescapeDataString(req.RequestUri!.Query);
+            return q.Contains("track_name=secret base ~君がくれたもの~", StringComparison.Ordinal)
+                && !q.Contains("(秘密基地", StringComparison.Ordinal)
+                ? Json("""[{"id":1,"trackName":"secret base ~君がくれたもの~","artistName":"茅野愛衣","duration":352,"instrumental":false,"syncedLyrics":"[00:01.00] one"}]""")
+                : Json("[]");
+        });
+        using var lyrics = new LyricsService(Config("lyrics"), NullLogger<LyricsService>.Instance, lrclib);
+        var result = await Ask(lyrics, Track(
+            "secret base ~君がくれたもの~ (秘密基地 ~你所给予之物~) (10 years after Ver.)",
+            "茅野愛衣 (かやの あい)/戸松遥 (とまつ はるか)", durMs: 352_504));
+        Assert.Equal("ok", result.Status);
+        Assert.StartsWith("[00:01.00]", result.Synced);
+        Assert.True(lrclib.Asked.Count is > 1 and <= 5, $"asked {lrclib.Asked.Count} times");
     }
 
     [Fact]

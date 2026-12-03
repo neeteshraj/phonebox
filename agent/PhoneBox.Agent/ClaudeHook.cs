@@ -8,85 +8,163 @@ namespace PhoneBox.Agent;
 /// Claude Code integration: a PermissionRequest hook in ~/.claude/settings.json posts each permission prompt to the
 /// agent, which shows it on the phone and returns Allow / Deny as the hook's output. No answer means no output, and
 /// Claude Code asks in the terminal as usual.
+///
+/// Claude Code inside WSL reads its hooks from the distro's own ~/.claude/settings.json, so with "Also watch Claude
+/// Code in WSL" on the hooks go there too, in the running distros where Claude Code has been used. They call curl
+/// (not curl.exe), which reaches this agent on 127.0.0.1 when WSL shares the loopback with Windows
+/// (networkingMode=mirrored); otherwise curl fails, the hook ends with exit 0, and Claude Code goes on as usual. The
+/// files the hooks went to are remembered (<see cref="WslInstallsPath"/>, see <see cref="WslHookInstalls"/>).
 /// </summary>
 public static class ClaudeHook
 {
     public const string Endpoint = "/api/hooks/claude/permission";
     private static readonly string Home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
     public static readonly string SettingsPath = Path.Combine(Home, ".claude", "settings.json");
+    /// <summary>The settings.json files inside WSL distros the hooks were installed to (a JSON list of paths).</summary>
+    internal static readonly string WslInstallsPath = Path.Combine(AppPaths.ConfigDir, "claude-hook-wsl.json");
+
+    /// <summary>
+    /// When the user answers a permission prompt in Claude Code's own window, Claude Code does not end the
+    /// PermissionRequest hook: the card stayed on the phone until it expired. PostToolUse, Stop and UserPromptSubmit
+    /// show that Claude Code went on, so these hooks withdraw the card: PostToolUse only the card of the same request,
+    /// the others every card of the session. (Denying in the terminal already ends the hook, which cancels the card.)
+    /// </summary>
+    public const string ContinuedEndpoint = "/api/hooks/claude/continued";
+    internal static readonly string[] ContinuedEvents = ["PostToolUse", "Stop", "UserPromptSubmit"];
+
+    public static int Continued(JsonElement input, ApprovalStore approvals)
+    {
+        if (input.ValueKind != JsonValueKind.Object) return 0;
+        var session = Str(input, "session_id") ?? "";
+        if (session.Length == 0) return 0;
+        // Stop runs this hook and the reply hook side by side: the reply card the other one is putting up stays
+        if (Str(input, "hook_event_name") == "Stop") return approvals.Withdraw("Claude Code", session, exceptTool: ReplyTitle);
+        if (Str(input, "hook_event_name") != "PostToolUse") return approvals.Withdraw("Claude Code", session);
+        var tool = Str(input, "tool_name") ?? "a tool";
+        var ti = input.TryGetProperty("tool_input", out var t) && t.ValueKind == JsonValueKind.Object ? t : default;
+        // the same title and detail DecideAsync put on the card. There is no request id to match: two identical
+        // requests pending in one session (parallel identical Bash calls) are both withdrawn here, and the second one
+        // is answered in the terminal as usual
+        return approvals.Withdraw("Claude Code", session, ToolTitle(tool), tool == "AskUserQuestion" ? QuestionDetail(ti) : Detail(tool, ti));
+    }
+
+    /// <summary>
+    /// Stop hook: with Reply from the phone on, the end of a Claude Code turn becomes a card with a text field on the
+    /// phone. A typed reply goes back as {"decision":"block","reason":…}, which Claude Code takes as its next
+    /// instruction instead of ending the turn. No reply (no phone, the time runs out, the user goes on in the terminal)
+    /// prints nothing, and the turn ends as usual.
+    /// </summary>
+    public const string StopEndpoint = "/api/hooks/claude/stop";
+    internal const string ReplyTitle = "Claude finished: reply";
+
+    public static async Task<object?> HandleStopAsync(JsonElement input, ConfigStore cfg, ApprovalStore approvals, SessionMonitor? sessions, CancellationToken aborted)
+    {
+        var c = cfg.Get().Claude;
+        if (!c.ReplyOnStop) return null;
+        if (c.OnlyWhenAway && Idle.Seconds() < 60) { approvals.Skipped("Claude Code", "the computer is in use (Only when I am away)"); return null; }
+        var reply = await AskReplyAsync(input, c, approvals, sessions, aborted);
+        return reply is null ? null : new { decision = "block", reason = reply };
+    }
+
+    /// <summary>Puts the reply card up and waits for it: the typed reply, or null without one (Done, no phone, the time
+    /// ran out). The reply itself is never logged.</summary>
+    internal static async Task<string?> AskReplyAsync(JsonElement input, ClaudeConfig c, ApprovalStore approvals, SessionMonitor? sessions, CancellationToken aborted)
+    {
+        if (input.ValueKind != JsonValueKind.Object) return null;
+        var sessionId = Str(input, "session_id") ?? "";
+        if (sessionId.Length == 0) return null;
+        var cwd = (Str(input, "cwd") ?? "").Trim();
+        var session = sessions?.Snapshot().FirstOrDefault(s => s.Id == "claude:" + sessionId);
+        var project = session?.Name ?? ProjectName(cwd);
+        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        // Claude's last reply is the text Show the conversation guards, so it goes to the phone only with that switch on.
+        // It comes from the hook's own input when Claude Code sends it; no file is read for it.
+        var last = c.ShareConversation ? Str(input, "last_assistant_message")?.Trim() : null;
+        var detail = last is { Length: > 0 } ? (last.Length > 3000 ? last[..3000] + "…" : last)
+            : "Claude Code finished its turn. Type what it should do next, or let this card go.";
+        var a = new Approval(ApprovalStore.NewId(), "Claude Code", sessionId, project, cwd.Length <= 1000 ? cwd : "…" + cwd[^999..],
+            ReplyTitle, detail, null, now, now + Math.Clamp(c.TimeoutSec, 10, 3600) * 1000L, "question", Custom: true, Reply: true);
+        var answer = await approvals.AskAsync(a, aborted);
+        // Done completes the card with no answer (see ApprovalStore.Decide), so any text here is a reply, even "skip"
+        return answer is { Length: > 0 } ? answer : null;
+    }
 
     /// <summary>Handles one hook call; returns the JSON for the hook to print, or null for "no decision".</summary>
     public static async Task<object?> HandleAsync(JsonElement input, ConfigStore cfg, ApprovalStore approvals, SessionMonitor sessions, CancellationToken aborted)
-        => await HandlePermissionAsync(input, cfg, approvals, sessions, aborted, "Claude Code", "claude:", allowQuestions: true);
+        => await HandlePermissionAsync(input, cfg, approvals, sessions, aborted, "Claude Code", "claude:", allowQuestions: true,
+            answerQuestions: true);
+
+    internal static async Task<object?> HandleWorkBuddyAsync(JsonElement input, ConfigStore cfg, ApprovalStore approvals,
+        SessionMonitor sessions, CancellationToken aborted)
+    {
+        var settings = cfg.Get();
+        if (!WorkBuddyHook.Allowed(settings))
+        {
+            approvals.Skipped("WorkBuddy", "No enabled AI sessions widget allows WorkBuddy phone approvals");
+            return null;
+        }
+
+        var answer = await HandlePermissionAsync(input, cfg, approvals, sessions, aborted, "WorkBuddy", "workbuddy:",
+            allowQuestions: true, workBuddy: settings.WorkBuddy);
+        // A widget may be disabled while the phone is deciding.
+        return answer is not null && WorkBuddyHook.Allowed(cfg.Get()) ? answer : null;
+    }
 
     /// <summary>Shared PermissionRequest protocol used by Claude Code, Codex and compatible agents.</summary>
     internal static async Task<object?> HandlePermissionAsync(JsonElement input, ConfigStore cfg, ApprovalStore approvals,
-        SessionMonitor sessions, CancellationToken aborted, string source, string? sessionPrefix, bool allowQuestions)
+        SessionMonitor sessions, CancellationToken aborted, string source, string? sessionPrefix, bool allowQuestions,
+        WorkBuddyConfig? workBuddy = null, bool answerQuestions = false)
     {
         // Claude Code's and Codex's own switches (Ask on the phone, Only when I am away); Cursor checks its own
         var c = cfg.Get().Claude;
-        if (!c.PhoneApprovals) { approvals.Skipped(source, "Ask on the phone is off"); return null; }
+        if (!(workBuddy?.PhoneApprovals ?? c.PhoneApprovals)) { approvals.Skipped(source, "Ask on the phone is off"); return null; }
         var tool = input.ValueKind == JsonValueKind.Object ? Str(input, "tool_name") ?? "a tool" : "a tool";
-        var ti = input.ValueKind == JsonValueKind.Object && input.TryGetProperty("tool_input", out var t) && t.ValueKind == JsonValueKind.Object ? t : default;
+        var toolInput = input.ValueKind == JsonValueKind.Object && input.TryGetProperty("tool_input", out var tIn) && tIn.ValueKind == JsonValueKind.Object ? tIn : default;
         var sessionId = input.ValueKind == JsonValueKind.Object ? Str(input, "session_id") ?? "" : "";
-        var rule = RuleContent(tool, ti);
+        var rule = RuleContent(tool, toolInput);
         // allowed for this session from the phone earlier: answered here, the phone is not asked again
         if (tool != "AskUserQuestion" && approvals.AllowedForSession(sessionId, tool, rule))
         {
             approvals.LogSessionAllow(sessionId, tool);
             return Output("allow", tool, rule);
         }
-        if (c.OnlyWhenAway && Idle.Seconds() < 60) { approvals.Skipped(source, "the computer is in use (Only when I am away)"); return null; }
-        var decision = await DecideAsync(input, cfg, approvals, sessions, aborted, source, sessionPrefix, allowQuestions);
+        if ((workBuddy?.OnlyWhenAway ?? c.OnlyWhenAway) && Idle.Seconds() < 60)
+        { approvals.Skipped(source, "the computer is in use (Only when I am away)"); return null; }
+        // Only Claude Code's hook asks for this (WorkBuddy shares this code), and only with "Answer Claude Code's questions
+        // on the phone" on: a question with a clear shape is answered on the phone, and the answer goes back as
+        // updatedInput.answers. It has its own path, so a typed answer such as "deny" is never read as a decision.
+        if (answerQuestions && c.AnswerQuestions && input.ValueKind == JsonValueKind.Object && Str(input, "tool_name") == "AskUserQuestion"
+            && input.TryGetProperty("tool_input", out var ti))
+        {
+            // the shape check is strict on purpose: say why the buttons are not offered (never the question itself), so a
+            // field a newer Claude Code adds shows up in the log
+            if (AnswerableQuestion(ti) is not { } question)
+                approvals.Skipped(source, "the question is not one single-choice question of the known shape, so the phone shows it as text");
+            else
+            {
+                var answer = await AskQuestionAsync(input, cfg, approvals, sessions, aborted, source, sessionPrefix, question.Options, c.TypedAnswers);
+                // a switch may be turned off while the phone is deciding: the answer then counts only if still allowed
+                var now = cfg.Get().Claude;
+                if (answer is null) return null;
+                if (!now.PhoneApprovals || !now.AnswerQuestions || (!now.TypedAnswers && question.Options.All(o => o.Value != answer)))
+                {
+                    approvals.Skipped(source, "a switch for answers on the phone was turned off while the card waited; the answer is dropped");
+                    return null;
+                }
+                return new
+                {
+                    hookSpecificOutput = new
+                    {
+                        hookEventName = "PermissionRequest",
+                        decision = new { behavior = "allow", updatedInput = AnsweredInput(ti, question.Question, answer) },
+                    },
+                };
+            }
+        }
+        var decision = await DecideAsync(input, cfg, approvals, sessions, aborted, source, sessionPrefix, allowQuestions, workBuddy?.TimeoutSec);
         if (decision is null) return null;
-        if (decision.StartsWith(AnswerPrefix, StringComparison.Ordinal)) return AnswerOutput(ti, decision[AnswerPrefix.Length..]);
         if (decision == "allow-session") approvals.AllowForSession(sessionId, tool, rule);
         return Output(decision, tool, rule);
-    }
-
-    /// <summary>What <see cref="DecideAsync"/> returns for a question answered on the phone: this prefix, then the answer.</summary>
-    internal const string AnswerPrefix = "answer:";
-
-    /// <summary>
-    /// The one question of an AskUserQuestion that the phone can answer: a single question, single choice, with options.
-    /// Its options become the card's buttons (the label is the value Claude expects back), and a typed answer is
-    /// accepted too, as the terminal's "Other" would be. Null for several questions or a multi-select: those are
-    /// answered in the terminal as before.
-    /// </summary>
-    internal static (string Question, ApprovalOption[] Options)? Answerable(JsonElement ti)
-    {
-        if (ti.ValueKind != JsonValueKind.Object || !ti.TryGetProperty("questions", out var qs) || qs.ValueKind != JsonValueKind.Array
-            || qs.GetArrayLength() != 1) return null;
-        var q = qs[0];
-        if (q.ValueKind != JsonValueKind.Object || Str(q, "question") is not { Length: > 0 } text) return null;
-        if (q.TryGetProperty("multiSelect", out var m) && m.ValueKind == JsonValueKind.True) return null;
-        if (!q.TryGetProperty("options", out var os) || os.ValueKind != JsonValueKind.Array) return null;
-        var options = os.EnumerateArray().Where(o => o.ValueKind == JsonValueKind.Object && Str(o, "label") is { Length: > 0 })
-            .Take(8).Select(o => new ApprovalOption(Str(o, "label")!, Str(o, "label")!, Str(o, "description"))).ToArray();
-        return options.Length > 0 ? (text, options) : null;
-    }
-
-    /// <summary>
-    /// The hook's answer to an AskUserQuestion: allow, with <c>updatedInput</c> carrying the original questions and
-    /// <c>answers</c> (question text → the chosen label, or the typed text). Claude Code needs updatedInput paired with
-    /// allow for this tool; updatedInput replaces the whole input, so the questions are passed back unchanged.
-    /// </summary>
-    internal static object? AnswerOutput(JsonElement ti, string answer)
-    {
-        if (Answerable(ti) is not { } a) return null;
-        var questions = JsonNode.Parse(ti.GetProperty("questions").GetRawText());
-        return new
-        {
-            hookSpecificOutput = new
-            {
-                hookEventName = "PermissionRequest",
-                decision = new
-                {
-                    behavior = "allow",
-                    updatedInput = new Dictionary<string, object?> { ["questions"] = questions, ["answers"] = new Dictionary<string, string> { [a.Question] = answer } },
-                },
-            },
-        };
     }
 
     /// <summary>
@@ -163,13 +241,105 @@ public static class ClaudeHook
     }
 
     /// <summary>
+    /// Fail-closed whitelist: only the known read-only tools pass; everything
+    /// else is high risk — unknown tools, tools Claude Code may add in the
+    /// future, PowerShell on Windows, every MCP tool (their names alone do
+    /// not say read from write, so they all count as writes) and the empty
+    /// string. The safety policy is judged on the trusted side (the agent):
+    /// the phone only presents what is decided here, and only this list may
+    /// ever grow — it can only tighten, never loosen.
+    /// </summary>
+    internal static bool IsHighRisk(string tool) =>
+        tool is not ("Read" or "Glob" or "Grep" or "LS" or "WebFetch" or "WebSearch"
+            or "TodoWrite" or "AskUserQuestion");
+
+    /// <summary>
     /// Shows one permission request (in the Claude Code PermissionRequest shape: tool_name, tool_input, cwd,
     /// session_id) on the phone and waits for it: "allow", "always" or "deny", or null when there is no answer (no
     /// phone, timed out, or an answer the agent has no use for). Each hook turns that into its own output, and checks
-    /// its own on/off switch before calling this; the time to answer (claude.timeoutSec) is shared by all of them.
+    /// its own on/off switch before calling this and may override the shared time to answer.
     /// </summary>
     internal static async Task<string?> DecideAsync(JsonElement input, ConfigStore cfg, ApprovalStore approvals,
-        SessionMonitor sessions, CancellationToken aborted, string source, string? sessionPrefix, bool allowQuestions)
+        SessionMonitor sessions, CancellationToken aborted, string source, string? sessionPrefix, bool allowQuestions, int? timeoutSec = null)
+    {
+        if (Card(input, cfg, sessions, source, sessionPrefix, allowQuestions, timeoutSec) is not { } a) return null;
+        var decision = await approvals.AskAsync(a, aborted);
+        // "skip" and an OpenCode-style typed answer ("answer") have no hook equivalent: no decision here;
+        // "allow-session" (Claude Code only, see Approval.CanAllowSession) allows and remembers it for the session
+        return decision is "allow" or "always" or "deny" or "allow-session" ? decision : null;
+    }
+
+    /// <summary>
+    /// Shows a Claude Code question with its choices (and a field for a typed answer when <paramref name="typed"/>),
+    /// and waits for it: the answer, as <see cref="ApprovalStore.Decide"/> accepted it (one of the choices, or the
+    /// typed text), or null without one. The result is only ever an answer: it is never compared with allow or deny.
+    /// The answer is never logged.
+    /// </summary>
+    internal static async Task<string?> AskQuestionAsync(JsonElement input, ConfigStore cfg, ApprovalStore approvals,
+        SessionMonitor sessions, CancellationToken aborted, string source, string? sessionPrefix, ApprovalOption[] choices, bool typed)
+    {
+        if (Card(input, cfg, sessions, source, sessionPrefix, allowQuestions: true, null, choices, typed) is not { } a) return null;
+        var answer = await approvals.AskAsync(a, aborted);
+        return answer is { Length: > 0 } ? answer : null;
+    }
+
+    /// <summary>
+    /// The AskUserQuestion input the phone can answer, in the shape the hooks reference gives the tool: only
+    /// "questions", with exactly one question that has a text, an optional header, multiSelect false or absent, and
+    /// options that each have a label and an optional description. The choices are its labels, which Claude Code expects
+    /// back in "answers". Null for anything else (an unknown field, two labels the same, a label or a description too
+    /// long to show; a label cannot be cut, as it is the answer), which stays a text card answered on the computer.
+    /// </summary>
+    internal static (string Question, ApprovalOption[] Options)? AnswerableQuestion(JsonElement ti)
+    {
+        const int MaxOptions = 10, MaxLabel = 200, MaxDescription = 1000;
+        if (ti.ValueKind != JsonValueKind.Object || !Only(ti, "questions") || !ti.TryGetProperty("questions", out var qs)
+            || qs.ValueKind != JsonValueKind.Array || qs.GetArrayLength() != 1) return null;
+        var q = qs[0];
+        if (q.ValueKind != JsonValueKind.Object || !Only(q, "question", "header", "options", "multiSelect")
+            || Str(q, "question") is not { Length: > 0 } text) return null;
+        if (q.TryGetProperty("header", out var h) && h.ValueKind != JsonValueKind.String) return null;
+        if (q.TryGetProperty("multiSelect", out var m) && m.ValueKind != JsonValueKind.False) return null;
+        if (!q.TryGetProperty("options", out var os) || os.ValueKind != JsonValueKind.Array || os.GetArrayLength() is 0 or > MaxOptions) return null;
+        var options = new List<ApprovalOption>();
+        foreach (var o in os.EnumerateArray())
+        {
+            if (o.ValueKind != JsonValueKind.Object || !Only(o, "label", "description")
+                || Str(o, "label") is not { Length: > 0 and <= MaxLabel } label || options.Any(x => x.Value == label)) return null;
+            if (o.TryGetProperty("description", out var d) && (d.ValueKind != JsonValueKind.String || d.GetString()!.Length > MaxDescription)) return null;
+            options.Add(new ApprovalOption(label, label, Str(o, "description") is { Length: > 0 } s ? s : null));
+        }
+        // the phone answers only a question whose whole card text it shows (QuestionDetail cuts a longer one)
+        if (QuestionDetail(ti).Length > MaxQuestionDetail) return null;
+        return (text, options.ToArray());
+    }
+
+    // only the given names, each at most once (a name twice is not a clear shape, and JsonNode.Parse refuses it)
+    private static bool Only(JsonElement o, params string[] names)
+    {
+        var seen = new HashSet<string>();
+        return o.EnumerateObject().All(p => names.Contains(p.Name) && seen.Add(p.Name));
+    }
+
+    /// <summary>
+    /// The tool input as Claude Code sent it, plus "answers": { question text: answer }. Returned as
+    /// decision.updatedInput with behavior "allow", it answers AskUserQuestion; updatedInput replaces the whole input,
+    /// so the questions go back unchanged.
+    /// </summary>
+    internal static JsonObject AnsweredInput(JsonElement ti, string question, string answer)
+    {
+        var input = JsonNode.Parse(ti.GetRawText()) as JsonObject ?? new JsonObject();
+        input["answers"] = new JsonObject { [question] = answer };
+        return input;
+    }
+
+    /// <summary>
+    /// The phone card for one request (null when the input is not an object). With <paramref name="choices"/> a
+    /// question card offers them, and a field for a typed answer when <paramref name="typed"/>; its detail is the same
+    /// text either way, so the PostToolUse withdrawal (<see cref="Continued"/>) still finds it.
+    /// </summary>
+    private static Approval? Card(JsonElement input, ConfigStore cfg, SessionMonitor sessions, string source, string? sessionPrefix,
+        bool allowQuestions, int? timeoutSec, ApprovalOption[]? choices = null, bool typed = false)
     {
         if (input.ValueKind != JsonValueKind.Object) return null;
         var c = cfg.Get().Claude;
@@ -184,16 +354,11 @@ public static class ClaudeHook
         // AskUserQuestion is a question, not a permission: Allow would only open the same question in the terminal.
         var question = allowQuestions && tool == "AskUserQuestion";
         var shownCwd = cwd.Length <= 1000 ? cwd : "…" + cwd[^999..];
-        var answerable = question ? Answerable(ti) : null;
-        var a = new Approval(ApprovalStore.NewId(), source, sessionId, project, shownCwd, ToolTitle(tool), question ? QuestionDetail(ti) : Detail(tool, ti),
-            ti.ValueKind == JsonValueKind.Object ? Str(ti, "description") : null, now, now + Math.Clamp(c.TimeoutSec, 10, 3600) * 1000L,
-            question ? "question" : "permission", Options: answerable?.Options, Custom: answerable is not null,
+        return new Approval(ApprovalStore.NewId(), source, sessionId, project, shownCwd, ToolTitle(tool), question ? QuestionDetail(ti) : Detail(tool, ti),
+            ti.ValueKind == JsonValueKind.Object ? Str(ti, "description") : null, now, now + Math.Clamp(timeoutSec ?? c.TimeoutSec, 10, 3600) * 1000L,
+            question ? "question" : "permission", HighRisk: !question && IsHighRisk(tool),
+            Options: question ? choices : null, Custom: question && choices is not null && typed,
             Diff: question ? null : BuildDiff(tool, ti));
-
-        var decision = await approvals.AskAsync(a, aborted);
-        // a question card takes only an answer or "skip" (ApprovalStore.Decide): anything else from it is the answer
-        if (question) return answerable is not null && decision is { Length: > 0 } and not "skip" ? AnswerPrefix + decision : null;
-        return decision is "allow" or "always" or "deny" or "allow-session" ? decision : null;
     }
 
     /// <summary>
@@ -220,18 +385,40 @@ public static class ClaudeHook
     private static string Detail(string tool, JsonElement ti)
     {
         if (ti.ValueKind != JsonValueKind.Object) return "";
+        // Claude Code names the file file_path (notebook_path for a notebook) and Pi names it path: both read alike
+        var file = Str(ti, "file_path") ?? Str(ti, "notebook_path") ?? Str(ti, "path");
         string? s = tool switch
         {
             "Bash" => Str(ti, "command"),
-            "Edit" or "MultiEdit" or "Read" or "NotebookEdit" => Str(ti, "file_path") ?? Str(ti, "notebook_path"),
-            "Write" => Str(ti, "file_path") is { } f ? f + "\n\n" + Head(Str(ti, "content") ?? "", 12) : null,
+            "Edit" or "MultiEdit" or "Read" or "NotebookEdit" => file,
+            "Write" => file is { } f ? f + "\n\n" + Head(Str(ti, "content") ?? "", 12) : null,
             "WebFetch" => Str(ti, "url"),
             "WebSearch" => Str(ti, "query"),
             _ => null,
         };
-        if (tool is "Edit" && s is not null && Str(ti, "new_string") is { } ns) s += "\n\n" + Head(ns, 12);
+        if (tool is "Edit" or "MultiEdit" && s is not null && NewText(ti) is { Length: > 0 } added) s += "\n\n" + Head(added, 12);
         s ??= JsonSerializer.Serialize(ti, new JsonSerializerOptions { WriteIndented = true });
         return s.Length > 3000 ? s[..3000] + "…" : s;
+    }
+
+    /// <summary>The longest question card text; a longer one is cut, and then the phone offers no answers.</summary>
+    internal const int MaxQuestionDetail = 3000;
+
+    /// <summary>
+    /// The text an edit writes, never the text it removes: Claude Code sends new_string, and Pi sends edits, each with
+    /// the new text as newText.
+    /// </summary>
+    private static string? NewText(JsonElement ti)
+    {
+        // every replacement the input carries, in every shape, so a card can't show one while the tool applies another:
+        // top-level new_string (Claude Code) or newText (Pi before 0.63.2), and each entry of edits (Pi's newText,
+        // Claude Code MultiEdit's new_string)
+        var added = new List<string>();
+        foreach (var t in new[] { Str(ti, "new_string"), Str(ti, "newText") }) if (t is not null) added.Add(t);
+        if (ti.TryGetProperty("edits", out var edits) && edits.ValueKind == JsonValueKind.Array)
+            foreach (var e in edits.EnumerateArray())
+                foreach (var t in new[] { Str(e, "newText"), Str(e, "new_string") }) if (t is not null) added.Add(t);
+        return added.Count == 0 ? null : string.Join("\n\n", added);
     }
 
     /// <summary>The questions and their choices as plain text: "Header: Question" and one line per choice.</summary>
@@ -256,7 +443,7 @@ public static class ClaudeHook
             }
         var s = sb.ToString();
         if (s.Length == 0) s = "Claude is asking something; answer it in the terminal on your PC.";
-        return s.Length > 3000 ? s[..3000] + "…" : s;
+        return s.Length > MaxQuestionDetail ? s[..MaxQuestionDetail] + "…" : s;
     }
 
     private static string Head(string text, int lines)
@@ -272,8 +459,53 @@ public static class ClaudeHook
 
     // --noproxy: a proxy in the user's curl settings (or *_proxy variables) must never receive the request, which
     // carries the command and paths the agent asks about
-    private static string HookCommand(int port, string endpoint) =>
-        $"{(OperatingSystem.IsWindows() ? "curl.exe" : "curl")} -s --noproxy 127.0.0.1 --max-time 3600 -X POST http://127.0.0.1:{port}{endpoint} -H \"Content-Type: application/json\" --data-binary \"@-\"";
+    // Windows runs curl.exe (the hook may run in PowerShell, where curl is Invoke-WebRequest); WSL, Linux and macOS curl
+    private static string HookCommand(int port, string endpoint, bool windows) =>
+        $"{(windows ? "curl.exe" : "curl")} -s --noproxy 127.0.0.1 --max-time 3600 -X POST http://127.0.0.1:{port}{endpoint} -H \"Content-Type: application/json\" --data-binary \"@-\"";
+
+    // One event that withdraws a card: short (the agent answers at once) and never blocking Claude Code
+    private static void ConfigureContinued(JsonObject hooks, string ev, bool install, int port, bool windows) =>
+        ConfigureEvent(hooks, ev, ContinuedEndpoint, install, new JsonObject
+        {
+            ["type"] = "command",
+            // "|| exit 0": with PhoneBox closed curl fails (exit 7) after every tool call, and Claude Code would show
+            // that as a hook error; a missed withdrawal only leaves the card until the request ends. The same text
+            // works in sh, bash and cmd.
+            ["command"] = HookCommand(port, ContinuedEndpoint, windows).Replace("--max-time 3600", "--max-time 3") + " || exit 0",
+            ["timeout"] = 10,
+        });
+
+    // The reply hook waits as long as a permission card does. It is installed whatever the switch says: with Reply from
+    // the phone off the agent answers at once, so turning the switch on needs no new Install
+    private static void ConfigureStop(JsonObject hooks, bool install, int port, int timeoutSec, bool windows) =>
+        ConfigureEvent(hooks, "Stop", StopEndpoint, install, new JsonObject
+        {
+            ["type"] = "command",
+            ["command"] = HookCommand(port, StopEndpoint, windows) + " || exit 0",
+            ["timeout"] = Math.Clamp(timeoutSec, 10, 3600) + 15,
+        });
+
+    private static void ConfigureEvent(JsonObject hooks, string ev, string endpoint, bool install, JsonObject hook)
+    {
+        // a user's entry of another shape is theirs: keep it and leave that event out (Install and Remove still work)
+        if (hooks[ev] is { } node && node is not JsonArray) return;
+        var groups = hooks[ev] as JsonArray ?? new JsonArray();
+        foreach (var g in groups.ToList())
+        {
+            if (g is not JsonObject go || go["hooks"] is not JsonArray hs) continue;
+            foreach (var h in hs.Where(h => IsOurs(h, endpoint)).ToList()) hs.Remove(h);
+            if (hs.Count == 0) groups.Remove(g);
+        }
+        if (install)
+        {
+            // Stop and UserPromptSubmit take no matcher
+            groups.Add(ev == "PostToolUse"
+                ? new JsonObject { ["matcher"] = "*", ["hooks"] = new JsonArray(hook) }
+                : new JsonObject { ["hooks"] = new JsonArray(hook) });
+        }
+        if (groups.Count > 0) { if (!ReferenceEquals(hooks[ev], groups)) hooks[ev] = groups; }
+        else hooks.Remove(ev);
+    }
 
     internal static bool IsOurs(JsonNode? hook, string endpoint)
     {
@@ -295,7 +527,53 @@ public static class ClaudeHook
 
     private static bool IsPathChar(char c) => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.' or '/' or '~' or '%';
 
-    public static bool Installed() => Installed(SettingsPath);
+    /// <summary>~/.claude/settings.json and the settings.json of each extra config folder that exists.</summary>
+    internal static List<string> SettingsPaths(IEnumerable<ClaudeCredentialDir>? extra, string? defaultPath = null) =>
+        Targets(extra, defaultPath).Where(t => t.Exists).Select(t => t.Path).ToList();
+
+    /// <summary>A settings.json Install and Remove reach; Label is null for ~/.claude and "WSL" for a distro's (Wsl).
+    /// Shown in the settings before writing. Running is false for a distro that is stopped: its file is not read (that
+    /// would start the distro). A recorded distro file counts as installed, running or not, so the page offers Remove.</summary>
+    public sealed record HookTarget(string? Label, string Path, bool Exists, bool Installed, bool Wsl = false, bool Running = true);
+
+    /// <summary>
+    /// Every settings.json Install and Remove reach: <see cref="Targets"/>, then the distros' (see
+    /// <see cref="WslHookInstalls.Targets"/>). WSL is asked only with WSL watching on or after an install there; otherwise
+    /// loading the settings page runs no wsl.exe and reads no \\wsl.localhost share.
+    /// </summary>
+    public static List<HookTarget> AllTargets(ClaudeConfig c) =>
+        AllTargets(c.ExtraCredentialDirs, c.WatchWsl, SettingsPath, () => WslHomes.Running(), WslInstallsPath);
+
+    internal static List<HookTarget> AllTargets(IEnumerable<ClaudeCredentialDir>? extra, bool wsl, string main,
+        Func<IReadOnlyList<WslHomes.Entry>> running, string installsPath)
+    {
+        var list = Targets(extra, main);
+        var remembered = WslHookInstalls.Remembered(installsPath);
+        var (inWsl, stopped) = WslHookInstalls.Targets(wsl, running, remembered, ".claude", "settings.json");
+        // a recorded file counts as installed also once its hooks are gone, while it is still to be made owner-only
+        // again: the page then offers Remove, which tries that again
+        list.AddRange(inWsl.Select(p => new HookTarget("WSL", p, true, Installed(p) || remembered.Contains(p, WslHookInstalls.PathComparer), Wsl: true)));
+        list.AddRange(stopped.Select(p => new HookTarget("WSL", p, true, true, Wsl: true, Running: false)));
+        return list;
+    }
+
+    /// <summary>~/.claude first, then each extra folder once however it is spelled. A folder that doesn't exist is listed
+    /// but never written: the hook doesn't create it.</summary>
+    internal static List<HookTarget> Targets(IEnumerable<ClaudeCredentialDir>? extra, string? defaultPath = null)
+    {
+        var main = defaultPath ?? SettingsPath;
+        var list = new List<HookTarget> { new(null, main, true, Installed(main)) };
+        var seen = new HashSet<string> { ClaudeCredentialDir.KeyOf(Path.GetDirectoryName(main)!) };
+        foreach (var d in extra ?? [])
+        {
+            if (d.TryKey() is not { } key || !seen.Add(key)) continue;
+            var dir = Path.GetFullPath(d.FullPath());
+            var path = Path.Combine(dir, "settings.json");
+            var exists = Directory.Exists(dir);
+            list.Add(new(d.Label, path, exists, exists && Installed(path)));
+        }
+        return list;
+    }
 
     internal static bool Installed(string path)
         => Installed(path, Endpoint);
@@ -307,34 +585,79 @@ public static class ClaudeHook
             var root = JsonNode.Parse(File.ReadAllText(path), documentOptions: new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
             return root is JsonObject obj
                 && obj["hooks"] is JsonObject hooks
-                && hooks["PermissionRequest"] is JsonArray groups
-                && groups.Any(g => g is JsonObject go && go["hooks"] is JsonArray hs && hs.Any(h => IsOurs(h, endpoint)));
+                && Has(hooks, "PermissionRequest", endpoint)
+                // Claude Code's hook from before the withdrawal hooks counts as not installed, so the settings offer
+                // Install again, which adds them; an event the user's file has in another shape is skipped by Install
+                && (endpoint != Endpoint || ContinuedEvents.All(ev => hooks[ev] is JsonObject or JsonValue || Has(hooks, ev, ContinuedEndpoint)))
+                // likewise a hook from before the reply hook: Install again adds it
+                && (endpoint != Endpoint || hooks["Stop"] is JsonObject or JsonValue || Has(hooks, "Stop", StopEndpoint));
         }
         catch { return false; }
     }
 
-    /// <summary>Adds (or, with install = false, removes) the PhoneBox hook, keeping everything else and a backup.</summary>
-    public static string? Configure(bool install, int port, int timeoutSec) =>
-        Configure(install, port, timeoutSec, SettingsPath);
+    private static bool Has(JsonObject hooks, string ev, string endpoint) =>
+        hooks[ev] is JsonArray groups
+        && groups.Any(g => g is JsonObject go && go["hooks"] is JsonArray hs && hs.Any(h => IsOurs(h, endpoint)));
+
+    /// <summary>
+    /// Adds (or, with install = false, removes) the PhoneBox hooks in ~/.claude, in each extra config folder and, with
+    /// WSL watching on, in the running distros where Claude Code has been used. Removing also takes them from every
+    /// distro they were installed in, with WSL watching off now too. Keeps everything else and a backup; returns the
+    /// first error, or null.
+    /// </summary>
+    public static string? ConfigureAll(bool install, int port, ClaudeConfig c) =>
+        ConfigureAll(install, port, c.TimeoutSec, c.ExtraCredentialDirs, c.WatchWsl, SettingsPath, () => WslHomes.Running(), WslInstallsPath);
+
+    internal static string? ConfigureAll(bool install, int port, int timeoutSec, IEnumerable<ClaudeCredentialDir>? extra, bool wsl,
+        string main, Func<IReadOnlyList<WslHomes.Entry>> running, string installsPath, Func<IReadOnlyList<string>, string?>? restrict = null) =>
+        WslHookInstalls.ConfigureAll(install, wsl, running, installsPath, ".claude", "settings.json",
+            // every file is tried, so one broken settings.json doesn't leave the others without the hook
+            native: () => SettingsPaths(extra, main).Select(p => Configure(install, port, timeoutSec, p)).ToList().FirstOrDefault(e => e is not null),
+            inDistro: (path, home, wrote) => Configure(install, port, timeoutSec, path, Endpoint, windows: false, reachable: home, wrote: wrote),
+            restrict: restrict);
 
     internal static string? Configure(bool install, int port, int timeoutSec, string path)
         => Configure(install, port, timeoutSec, path, Endpoint);
 
-    internal static string? Configure(bool install, int port, int timeoutSec, string path, string endpoint)
+    /// <summary>
+    /// Adds (or removes) the hooks in one settings.json. <paramref name="windows"/> picks curl.exe or curl (the system's
+    /// own when not given). With <paramref name="reachable"/> (a distro's home), a missing file counts as nothing to
+    /// remove only while that folder can be read: a share that stopped answering could still hold the hooks. Removing
+    /// from a file that has none of PhoneBox's entries leaves it as it is. <paramref name="wrote"/> gets each file
+    /// written: the backup, then the file itself.
+    /// </summary>
+    internal static string? Configure(bool install, int port, int timeoutSec, string path, string endpoint, bool? windows = null,
+        string? reachable = null, Action<string>? wrote = null)
     {
+        var win = windows ?? OperatingSystem.IsWindows();
         try
         {
             JsonObject root;
-            if (File.Exists(path))
+            // read directly: File.Exists also answers false when a distro's share or the file cannot be reached
+            string? text;
+            try { text = File.ReadAllText(path); }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { text = null; }
+            // a Linux symlink seen through \\wsl.localhost: writing would put a file with only the hooks in its place
+            if (text is null && WslHookInstalls.UnreadableEntry(path))
+                throw new InvalidDataException("settings.json is a link Windows cannot follow; add the hooks inside the distro");
+            if (text is null && !install && reachable is not null)
+                // nothing to remove in a distro, unless the home that should hold it cannot be read either
+                return Directory.Exists(reachable) ? null : $"not removed, {reachable} cannot be reached";
+            // nothing to remove from a missing or empty file: no file is made for it
+            if (!install && string.IsNullOrWhiteSpace(text)) return null;
+            if (text is not null)
             {
-                var text = File.ReadAllText(path);
                 if (string.IsNullOrWhiteSpace(text)) root = new JsonObject();
                 else
                 {
                     root = JsonNode.Parse(text, documentOptions: new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true }) as JsonObject
                            ?? throw new InvalidDataException("settings.json is not a JSON object");
+                    // nothing of PhoneBox's to remove: the file stays as the user wrote it (comments, layout, mode). A hooks
+                    // section of another shape still gets its error below.
+                    if (!install && WellFormed(root) && !HasOurs(root, endpoint)) return null;
                     // owner-only like the replacement below: the file can hold API keys (its "env" section)
                     AppPaths.WriteAllTextPrivate(path + ".phonebox.bak", text);
+                    wrote?.Invoke(path + ".phonebox.bak");
                 }
             }
             else root = new JsonObject();
@@ -360,7 +683,7 @@ public static class ClaudeHook
                     ["hooks"] = new JsonArray(new JsonObject
                     {
                         ["type"] = "command",
-                        ["command"] = HookCommand(port, endpoint),
+                        ["command"] = HookCommand(port, endpoint, win),
                         ["timeout"] = Math.Clamp(timeoutSec, 10, 3600) + 15,
                     }),
                 });
@@ -369,6 +692,12 @@ public static class ClaudeHook
                 if (!ReferenceEquals(hooks["PermissionRequest"], groups)) hooks["PermissionRequest"] = groups;
             }
             else hooks.Remove("PermissionRequest");
+            // only Claude Code's own hook gets the events that withdraw a card answered on the computer
+            if (endpoint == Endpoint)
+            {
+                foreach (var ev in ContinuedEvents) ConfigureContinued(hooks, ev, install, port, win);
+                ConfigureStop(hooks, install, port, timeoutSec, win);
+            }
             if (hooks.Count > 0)
             {
                 if (!ReferenceEquals(root["hooks"], hooks)) root["hooks"] = hooks;
@@ -379,10 +708,31 @@ public static class ClaudeHook
             var tmp = path + ".tmp";
             // created owner-only: moving a 0644 file over the original would widen a private settings file
             AppPaths.WriteAllTextPrivate(tmp, root.ToJsonString(new JsonSerializerOptions { WriteIndented = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping }));
-            File.Move(tmp, path, overwrite: true);
+            try { File.Move(tmp, path, overwrite: true); }
+            catch
+            {
+                // a temporary copy left behind would keep the settings in a file nobody looks after
+                try { File.Delete(tmp); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+                throw;
+            }
+            wrote?.Invoke(path);
             return null;
         }
         catch (Exception ex) { return ex.Message; }
+    }
+
+    // a hooks section Install and Remove can work on: absent, or an object whose PermissionRequest is absent or a list
+    private static bool WellFormed(JsonObject root) =>
+        root["hooks"] is null || (root["hooks"] is JsonObject hooks && hooks["PermissionRequest"] is null or JsonArray);
+
+    // any PhoneBox entry for this endpoint (and, for Claude Code's own hook, the withdrawal and reply hooks), in a
+    // hooks section of any shape
+    private static bool HasOurs(JsonObject root, string endpoint)
+    {
+        if (root["hooks"] is not JsonObject hooks) return false;
+        string[] endpoints = endpoint == Endpoint ? [Endpoint, ContinuedEndpoint, StopEndpoint] : [endpoint];
+        return hooks.Any(ev => ev.Value is JsonArray groups && groups.Any(g =>
+            g is JsonObject go && go["hooks"] is JsonArray hs && hs.Any(h => endpoints.Any(e => IsOurs(h, e)))));
     }
 }
 

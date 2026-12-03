@@ -162,6 +162,68 @@ public class RuleTests
         }
     }
 
+    [Fact]
+    public void NightRuleActivatesWithoutAnEventAndAPauseReleasesIt()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), $"phonebox-rule-night-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        PushStore? push = null;
+        try
+        {
+            var cfgPath = Path.Combine(dir, "config.json");
+            File.WriteAllText(cfgPath, """
+            { "rules": [ { "id": "night", "name": "Night", "when": "always", "then": "night", "whileActive": true } ] }
+            """);
+            var cfg = new ConfigStore(cfgPath);
+            push = new PushStore(Microsoft.Extensions.Logging.Abstractions.NullLogger<PushStore>.Instance, Path.Combine(dir, "push.json"));
+            var engine = NewEngine(cfg, push);
+
+            // the phone learns about the night screen from the active-rule list, not from a push event
+            var seq = push.Seq;
+            engine.Evaluate();
+            Assert.Equal(["night"], engine.Active());
+            Assert.Empty(push.Since(seq));
+
+            engine.Pause(5);
+            engine.Evaluate();
+            Assert.Empty(engine.Active());                 // the pause releases the night screen as well
+            Assert.Empty(push.Since(seq));
+
+            engine.Pause(0);
+            engine.Evaluate();
+            Assert.Equal(["night"], engine.Active());      // resuming brings the rule back
+        }
+        finally
+        {
+            push?.Dispose();
+            Directory.Delete(dir, true);
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ANotifyRuleAsksForASoundOnlyWhenItsBoxIsTicked(bool sound)
+    {
+        var dir = Path.Combine(Path.GetTempPath(), $"phonebox-rule-sound-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(dir);
+        PushStore? push = null;
+        try
+        {
+            push = new PushStore(Microsoft.Extensions.Logging.Abstractions.NullLogger<PushStore>.Instance, Path.Combine(dir, "push.json"));
+            var engine = NewEngine(new ConfigStore(Path.Combine(dir, "config.json")), push);
+            var seq = push.Seq;
+            engine.Test(new RuleConfig { Id = "r", Name = "R", When = "always", Then = "notify", Sound = sound });
+            // null, not false: an unticked box leaves the choice to the display option
+            Assert.Equal(sound ? JsonValueKind.True : JsonValueKind.Null, push.Since(seq).Single(e => e.Kind == "notify").Data!.Value.GetProperty("sound").ValueKind);
+        }
+        finally
+        {
+            push?.Dispose();
+            Directory.Delete(dir, true);
+        }
+    }
+
     private static RuleEngine NewEngine(ConfigStore cfg, PushStore push) => new(cfg, push,
         new SessionMonitor(Microsoft.Extensions.Logging.Abstractions.NullLogger<SessionMonitor>.Instance),
         new MediaMonitor(Microsoft.Extensions.Logging.Abstractions.NullLogger<MediaMonitor>.Instance),

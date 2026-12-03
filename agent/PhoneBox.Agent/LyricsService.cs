@@ -40,7 +40,12 @@ public sealed partial class LyricsService : IDisposable
         _config = config;
         _log = log;
         _clock = clock ?? (() => Environment.TickCount64);
-        _http = new HttpClient(handler ?? new SocketsHttpHandler { PooledConnectionLifetime = TimeSpan.FromMinutes(10), AllowAutoRedirect = false })
+        _http = new HttpClient(handler ?? new SocketsHttpHandler
+        {
+            PooledConnectionLifetime = TimeSpan.FromMinutes(10), AllowAutoRedirect = false,
+            // a search answer is mostly lyrics text: compressed, it is about a tenth of the size
+            AutomaticDecompression = DecompressionMethods.All,
+        })
         {
             BaseAddress = new Uri(Host),
             Timeout = TimeSpan.FromSeconds(10),
@@ -63,11 +68,21 @@ public sealed partial class LyricsService : IDisposable
     {
         if (!Wanted(deviceId, widget)) return new LyricsResult("off");
         if (media is null || string.IsNullOrWhiteSpace(media.Title)) return new LyricsResult("idle");
-        var (title, artist) = CleanQuery(media.Title, media.Artist);
-        if (title.Length == 0) return new LyricsResult("idle");
+        // Apple Music for Windows puts the album after the artist ("Glocky — Northside Melodies") and leaves the album empty:
+        // split before the title is cleaned (which compares the artist with the title), and keep the whole field as one
+        // more search, for an artist whose own name has such a dash
         var album = media.Album?.Trim() ?? "";
+        var rawArtist = media.Artist;
+        string? combined = null;
+        if (album.Length == 0 && SplitArtistAlbum((rawArtist ?? "").Trim()) is { } split)
+        {
+            combined = rawArtist!.Trim();
+            (rawArtist, album) = split;
+        }
+        var (title, artist) = CleanQuery(media.Title, rawArtist);
+        if (title.Length == 0) return new LyricsResult("idle");
         var seconds = media.DurMs > 0 ? (int)Math.Round(media.DurMs / 1000.0) : 0;
-        var key = string.Join('\n', artist, title, album, seconds).ToLowerInvariant();
+        var key = KeyOf(title, artist, album, seconds, combined);
         Task<LyricsResult> task;
         lock (_gate)
         {
@@ -79,7 +94,7 @@ public sealed partial class LyricsService : IDisposable
             // its answer cached (LookUp caches before it completes), and that answer has expired since: start a new one.
             if (!_pending.TryGetValue(key, out var running) || running.IsCompleted)
             {
-                running = Task.Run(() => LookUp(title, artist, album, seconds));
+                running = Task.Run(() => LookUp(title, artist, album, seconds, combined));
                 _pending[key] = running;
                 // forgotten once it is done (only this lookup: a newer one for the same song stays)
                 _ = running.ContinueWith(done =>
@@ -95,15 +110,15 @@ public sealed partial class LyricsService : IDisposable
         return result with { Title = title, Artist = artist };
     }
 
-    private async Task<LyricsResult> LookUp(string title, string artist, string album, int seconds)
+    private async Task<LyricsResult> LookUp(string title, string artist, string album, int seconds, string? combined = null)
     {
         LyricsResult result;
         long keep;
         // LRCLIB failed a moment ago: no request until the back-off is over; the song is asked again after it
-        if (PausedFor() is > 0 and var quiet) return Remember(title, artist, album, seconds, new LyricsResult("error"), quiet);
+        if (PausedFor() is > 0 and var quiet) return Remember(title, artist, album, seconds, new LyricsResult("error"), quiet, combined);
         try
         {
-            result = await Fetch(title, artist, album, seconds);
+            result = await Fetch(title, artist, album, seconds, combined);
             keep = result.Status switch { "ok" => 6 * 3600_000L, "off" => 0, _ => 30 * 60_000L };
             lock (_gate) _failures = 0;
         }
@@ -115,7 +130,8 @@ public sealed partial class LyricsService : IDisposable
         }
         catch (Exception ex)
         {
-            _log.LogDebug("lyrics: {Msg}", ex.Message);
+            // a warning, so agent.log says why (the back-off below keeps it rare); no track names in it
+            _log.LogWarning("lyrics: LRCLIB lookup failed: {Msg} ({Cause})", ex.Message, ex.GetBaseException().Message);
             result = new LyricsResult("error");
             lock (_gate)
             {
@@ -127,7 +143,7 @@ public sealed partial class LyricsService : IDisposable
                 _quietUntil = Math.Max(_quietUntil, _clock() + keep);
             }
         }
-        return Remember(title, artist, album, seconds, result, keep);
+        return Remember(title, artist, album, seconds, result, keep, combined);
     }
 
     /// <summary>How many answers are held now (tests: expired ones are dropped).</summary>
@@ -152,9 +168,13 @@ public sealed partial class LyricsService : IDisposable
     /// Keeps an answer for <paramref name="keep"/> ms, at most <see cref="CacheSize"/> songs. Expired answers are dropped
     /// whenever lyrics are asked for (and here), so memory holds only answers that would still be used.
     /// </summary>
-    private LyricsResult Remember(string title, string artist, string album, int seconds, LyricsResult result, long keep)
+    // the whole artist field (when it was split) belongs to the key: it is one more search, so a lookup without it is another
+    private static string KeyOf(string title, string artist, string album, int seconds, string? combined) =>
+        string.Join('\n', artist, title, album, seconds, combined ?? "").ToLowerInvariant();
+
+    private LyricsResult Remember(string title, string artist, string album, int seconds, LyricsResult result, long keep, string? combined = null)
     {
-        var key = string.Join('\n', artist, title, album, seconds).ToLowerInvariant();
+        var key = KeyOf(title, artist, album, seconds, combined);
         lock (_gate)
         {
             var now = _clock();
@@ -167,32 +187,116 @@ public sealed partial class LyricsService : IDisposable
         return result;
     }
 
-    private async Task<LyricsResult> Fetch(string title, string artist, string album, int seconds)
+    private async Task<LyricsResult> Fetch(string title, string artist, string album, int seconds, string? combined = null)
     {
         // the exact match first (it needs the album and the length), then a search by title and artist
         if (album.Length > 0 && seconds is > 0 and <= 3600 && artist.Length > 0)
         {
             var url = $"/api/get?track_name={Uri.EscapeDataString(title)}&artist_name={Uri.EscapeDataString(artist)}"
                 + $"&album_name={Uri.EscapeDataString(album)}&duration={seconds}";
-            using var res = await _http.GetAsync(url);
-            if (res.IsSuccessStatusCode)
+            // an exact lookup that times out, loses the connection or meets a server error goes on to the search; a
+            // refusal that asks to slow down (429, or any Retry-After) still stops here
+            try
             {
-                using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
-                if (FromEntry(doc.RootElement) is { } exact) return exact;
+                // the status line and the headers decide before the body is read: a body that breaks off after a 429
+                // must not turn the refusal into a failure that goes on to the search
+                using var cts = new CancellationTokenSource(_http.Timeout);
+                using var res = await _http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, cts.Token);
+                // the header itself counts, whatever the status: a Retry-After of 0 or a past date is still a request to
+                // slow down; other answers below 500 are refusals too, except 404 (not in the database: search instead)
+                if (!res.IsSuccessStatusCode
+                    && (res.Headers.RetryAfter is not null || ((int)res.StatusCode < 500 && res.StatusCode != HttpStatusCode.NotFound)))
+                    throw Refused(res);
+                if (res.IsSuccessStatusCode)
+                {
+                    await res.Content.LoadIntoBufferAsync(_http.MaxResponseContentBufferSize, cts.Token);
+                    using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync(cts.Token));
+                    if (FromEntry(doc.RootElement) is { } exact) return exact;
+                }
+                else if (res.StatusCode != HttpStatusCode.NotFound)
+                    _log.LogInformation("lyrics: exact lookup failed ({Msg}), trying the search", Refused(res).Message);
             }
-            else if (res.StatusCode != HttpStatusCode.NotFound) throw Refused(res);
+            catch (Exception ex) when (ex is OperationCanceledException or HttpRequestException and not LrclibRefusedException)
+            {
+                _log.LogInformation("lyrics: exact lookup failed ({Msg}), trying the search", ex.GetBaseException().Message);
+            }
         }
-        // a failure of another lookup may have started a back-off meanwhile: no second request during it
-        if (PausedFor() is > 0 and var left) throw new LrclibPausedException(left);
-        // no widget wants lyrics any more (its option was turned off while the exact lookup ran): no second request
-        if (!_config.Get().Widgets(enabledPagesOnly: true).Any(w => w.Type == "lyrics" && w.Bool("lookup") == true))
-            return new LyricsResult("off");
-        var search = $"/api/search?track_name={Uri.EscapeDataString(title)}" + (artist.Length > 0 ? $"&artist_name={Uri.EscapeDataString(artist)}" : "");
-        using (var res = await _http.GetAsync(search))
+        // The searches, widest first: as the player named the track, then with the extra artists and the bracketed
+        // extras dropped. A player often carries a translation in brackets or a version note ("(10 years after Ver.)")
+        // in the title and several artists in one string; LRCLIB matches the track name as a whole, so such a title
+        // finds nothing even when the song is there. An ordinary title has one query here, as before.
+        // With an artist field that was split ("Artist — Album"), the whole field's searches come first, then the split artist's.
+        foreach (var (queryTitle, queryArtist) in combined is null ? Queries(title, artist) : Queries(title, combined).Concat(Queries(title, artist)).Distinct())
         {
+            // a failure of another lookup may have started a back-off meanwhile: no further request during it
+            if (PausedFor() is > 0 and var left) throw new LrclibPausedException(left);
+            // no widget wants lyrics any more (its option was turned off while the exact lookup ran): no further request
+            if (!_config.Get().Widgets(enabledPagesOnly: true).Any(w => w.Type == "lyrics" && w.Bool("lookup") == true))
+                return new LyricsResult("off");
+            var search = $"/api/search?track_name={Uri.EscapeDataString(queryTitle)}"
+                + (queryArtist.Length > 0 ? $"&artist_name={Uri.EscapeDataString(queryArtist)}" : "");
+            using var res = await _http.GetAsync(search);
             if (!res.IsSuccessStatusCode) throw Refused(res);
             using var doc = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
-            return Best(doc.RootElement, seconds, title, artist) ?? new LyricsResult("notfound");
+            if (Best(doc.RootElement, seconds, queryTitle, queryArtist) is { } hit) return hit;
+        }
+        return new LyricsResult("notfound");
+    }
+
+    /// <summary>
+    /// The searches to try for one track, widest first: as the player named it, then with the extra artists dropped
+    /// (a string like "A (…)/B (…)" names them together), then with the bracketed extras of the title dropped too
+    /// ("(Chinese title)", "(10 years after Ver.)"). Duplicates are left out, so an ordinary title costs one search.
+    /// </summary>
+    internal static IEnumerable<(string Title, string Artist)> Queries(string title, string artist)
+    {
+        var first = FirstArtist(artist);
+        var bare = WithoutTrailingGroups(title);
+        // a title and artist as they are: one query, as before
+        if (bare == title && first == artist) return [(title, artist)];
+        var candidates = new List<(string Title, string Artist)> { (title, artist) };
+        if (first != artist) candidates.Add((title, first));
+        if (bare != title)
+        {
+            candidates.Add((bare, artist));
+            if (first != artist) candidates.Add((bare, first));
+        }
+        // the title alone, tried last when the artist-filtered searches above found nothing
+        candidates.Add((bare, ""));
+        return candidates.Distinct();
+    }
+
+    /// <summary>The first artist of a string that names several ("A (…)/B (…)" or "A &amp; B"), without its own bracketed note.</summary>
+    /// <summary>
+    /// "Artist — Album" (an em dash with a space on each side, as Apple Music for Windows reports a track with no album of its
+    /// own) as its two parts; null for any other artist (#790).
+    /// </summary>
+    internal static (string Artist, string Album)? SplitArtistAlbum(string artist)
+    {
+        var at = artist.IndexOf(" \u2014 ", StringComparison.Ordinal);
+        if (at <= 0) return null;
+        var left = artist[..at].Trim();
+        var right = artist[(at + 3)..].Trim();
+        return left.Length > 0 && right.Length > 0 ? (left, right) : null;
+    }
+
+    internal static string FirstArtist(string artist)
+    {
+        var a = artist.Trim();
+        var cut = a.IndexOfAny(['/', '、', '&', ';', '；', ',']);
+        if (cut > 0) a = a[..cut].Trim();
+        return TrailingGroup().Replace(a, "").Trim();
+    }
+
+    /// <summary>A title without the bracketed notes at its end: "(Chinese title)", "[Live]", "(10 years after Ver.)".</summary>
+    internal static string WithoutTrailingGroups(string title)
+    {
+        var t = title.Trim();
+        while (true)
+        {
+            var shorter = TrailingGroup().Replace(t, "").Trim();
+            if (shorter == t || shorter.Length == 0) return t;
+            t = shorter;
         }
     }
 
@@ -270,6 +374,10 @@ public sealed partial class LyricsService : IDisposable
 
     [GeneratedRegex(@"\s*[\(\[](?:official|lyric|lyrics|audio|video|hd|hq|4k|visualizer|visualiser|music video|clip officiel|videoclip|mv)[^\)\]]*[\)\]]", RegexOptions.IgnoreCase)]
     private static partial Regex Extras();
+
+    /// <summary>A trailing bracketed group in either width: "(…)", "[…]", "（…）", "【…】".</summary>
+    [GeneratedRegex(@"\s*(?:\([^()]*\)|\[[^\[\]]*\]|（[^（）]*）|【[^【】]*】)\s*$")]
+    private static partial Regex TrailingGroup();
 
     [GeneratedRegex(@"\s+")]
     private static partial Regex Spaces();

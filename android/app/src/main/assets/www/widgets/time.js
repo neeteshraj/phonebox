@@ -1,4 +1,4 @@
-import { $, LOCALE, buzz, fmtTime, h, en, haptic, icon, labelled, pad, r1, rich, store, t, tick, toast, tp } from '../main.js';
+import { $, I18n, LOCALE, PREVIEW, alarmWake, bridge, buzz, cfg, chime, clockPeriod, fmtClock, fmtDur, fmtTime, h, en, haptic, icon, idle, labelled, pad, r1, rich, store, t, tick, toast, tp } from '../main.js';
 import { W } from '../registry.js';
 import { dialEl, lines } from './helpers.js';
 const tr = (...args) => t(...args); // some widgets below name a local `t` (a timer element), which hides the translator
@@ -33,12 +33,26 @@ W.analog = {
   },
 };
 
+// The locale API uses 1–7, the Date API uses 0–6.
+export function weekStartDay() {
+  const setting = cfg.display?.weekStart;
+  if (setting === 'sunday') return 0;
+  if (setting === 'auto') {
+    try {
+      const locale = new Intl.Locale(LOCALE);
+      const info = locale.getWeekInfo?.() ?? locale.weekInfo;
+      if (info) return info.firstDay % 7;
+    } catch (_) {}
+  }
+  return 1;
+}
+
 W.progress = {
   needs: ['tick'],
   create(box) {
     const rows = ['Day', 'Week', 'Month', 'Year'].map((n) => {
       const pct = h('span'), bar = h('i');
-      const row = h('div', 'pr-row', h('div', 'm-row', h('span', null, n), pct), h('div', 'track', bar));
+      const row = h('div', 'pr-row', h('div', 'm-row', h('span', null, tp(n)), pct), h('div', 'track', bar));
       return { pct, bar, row };
     });
     box.append(h('div', 'w-title', en('Time')), h('div', 'pr-list', rows.map((r) => r.row)));
@@ -46,12 +60,13 @@ W.progress = {
     return {
       update() {
         const now = new Date();
-        const minute = Math.floor(now.getTime() / 60_000);
-        if (minute === shown) return;
-        shown = minute;
+        const firstDay = weekStartDay();
+        const key = Math.floor(now.getTime() / 60_000) + '/' + firstDay;
+        if (key === shown) return;
+        shown = key;
         const day0 = new Date(now.getFullYear(), now.getMonth(), now.getDate());
         const day1 = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
-        const wk0 = new Date(day0); wk0.setDate(day0.getDate() - ((day0.getDay() + 6) % 7));
+        const wk0 = new Date(day0); wk0.setDate(day0.getDate() - ((day0.getDay() - firstDay + 7) % 7));
         const wk1 = new Date(wk0); wk1.setDate(wk0.getDate() + 7);
         const m0 = new Date(now.getFullYear(), now.getMonth(), 1), m1 = new Date(now.getFullYear(), now.getMonth() + 1, 1);
         const y0 = new Date(now.getFullYear(), 0, 1), y1 = new Date(now.getFullYear() + 1, 0, 1);
@@ -70,7 +85,7 @@ W.stopwatch = {
     const save = () => store.set(key, st);
     const t = h('div', 'sw-t'), laps = h('div', 'sw-laps');
     const a = labelled(h('button', 'pb main', icon('play')), tr('w.a.start')), b = labelled(h('button', 'pb', icon('rotate-ccw')), tr('w.a.restart'));
-    box.append(h('div', 'w-title', en('Stopwatch')), t, h('div', 'pomo-btns', b, a), laps);
+    box.append(h('div', 'timer-layout', h('div', 'w-title', en('Stopwatch')), t, h('div', 'pomo-btns', b, a), laps));
     const elapsed = () => st.acc + (st.start ? Date.now() - st.start : 0);
     const fmtSw = (ms) => { const s = Math.floor(ms / 1000); const hh = Math.floor(s / 3600); return (hh ? hh + ':' + pad(Math.floor((s % 3600) / 60)) : Math.floor(s / 60)) + ':' + pad(s % 60) + '.' + Math.floor((ms % 1000) / 100); };
     const renderLaps = () => laps.replaceChildren(...st.laps.slice(-6).reverse().map((l, i, arr) => h('div', 'sw-lap', h('span', null, '#' + (st.laps.length - i)), h('span', null, fmtSw(l)))));
@@ -92,10 +107,11 @@ W.timer = {
     let st = store.get(key, null) || { endsAt: null, left: 0, total: 0 };
     const save = () => store.set(key, st);
     const dial = dialEl(), btns = h('div', 'tm-btns');
-    box.append(h('div', 'w-title', o.label || en('Timer')), dial, btns);
-    box.style.setProperty('--q', o.color || '#38bdf8');
+    box.append(h('div', 'timer-layout', h('div', 'w-title', o.label || en('Timer')), dial, btns));
+    box.style.setProperty('--q', o.color || 'var(--ping)');
     const remaining = () => (st.endsAt ? Math.max(0, st.endsAt - Date.now()) : st.left);
     const renderBtns = () => {
+      btns.classList.toggle('presets', !st.total);
       if (!st.total) {
         btns.replaceChildren(...presets.map((m) => { const b = h('button', 'chip-btn', m + 'm'); b.addEventListener('click', () => { haptic(); st = { endsAt: Date.now() + m * 60000, left: m * 60000, total: m * 60000 }; save(); renderBtns(); render(); }); return b; }));
       } else {
@@ -118,7 +134,9 @@ W.timer = {
     const render = () => {
       if (st.endsAt && remaining() <= 0) {
         st = { endsAt: null, left: 0, total: 0 }; save(); renderBtns();
+        alarmWake();
         buzz('0,300,150,300,150,600');
+        if (o.sound === true) chime(o.soundVolume, true);
         toast(tp('Time is up'), 'ok', '⏳ ' + (o.label || tp('Timer')), 6);
       }
       const left = remaining();
@@ -130,6 +148,61 @@ W.timer = {
   },
 };
 
+// The phone's next alarm clock, read from Android (Bridge.nextAlarm). The alarm stays the Clock app's own, so it
+// rings even when the panel is closed or the computer is off; this widget only shows it and opens the Clock app.
+W.alarm = {
+  needs: ['tick'],
+  create(box, { o }) {
+    const native = !!(bridge && bridge.nextAlarm && bridge.openAlarms);
+    const time = h('div', 'al-time'), day = h('div', 'al-day'), left = h('div', 'al-left');
+    const add = labelled(h('button', 'pb al-add', icon('plus')), tp('New alarm'));
+    add.hidden = !native;
+    // a native button (named by the alarm it shows) so the alarm list opens from the keyboard too; its click reaches
+    // the box, where a tap anywhere on the widget opens the list
+    const show = h('button', 'al-show', time, day, left);
+    show.type = 'button';
+    show.disabled = !native;
+    box.append(h('div', 'al-head', h('div', 'w-title', o.title || en('Next alarm')), add), show);
+    const open = (create) => { if (!native) return; haptic(); try { bridge.openAlarms(create); } catch (_) {} };
+    box.addEventListener('click', () => open(false));
+    add.addEventListener('click', (e) => { e.stopPropagation(); open(true); });
+    let at = null, readAt = 0, shown = '';
+    // Android has no change callback the panel can hear, so it is read again every 15 s and whenever the panel comes
+    // back (after an alarm was changed in the Clock app)
+    const read = () => {
+      readAt = Date.now();
+      try { const v = JSON.parse(bridge.nextAlarm() || 'null'); at = v && Number.isFinite(v.at) ? v.at : null; } catch (_) { at = null; }
+    };
+    const onVisible = () => { if (!document.hidden) readAt = 0; };
+    document.addEventListener('visibilitychange', onVisible);
+    // AM/PM in the panel's language (like the Clock widget), not always the English one
+    const fmtAt = (d) => fmtClock(d.getHours(), d.getMinutes(), clockPeriod(d));
+    return {
+      update() {
+        const now = Date.now();
+        // nobody sees a paused panel: no reads then, and the first tick back reads at once
+        if (native && idle()) readAt = 0;
+        // now < readAt: the phone's clock was set back, which must not hold the next read off for that long
+        else if (native && (now - readAt > 15000 || now < readAt)) read();
+        const k = JSON.stringify([native, at, Math.floor(now / 30000), fmtAt(new Date(0)), LOCALE]);
+        if (k === shown) return;
+        shown = k;
+        box.classList.toggle('none', !native || !at);
+        if (!native) { time.textContent = '—'; day.textContent = tp('Only in the phone app'); left.textContent = ''; return; }
+        if (!at) { time.textContent = '—'; day.textContent = tp('No alarm set'); left.textContent = tp('Tap to open the Clock app'); return; }
+        const d = new Date(at), today = new Date();
+        const tomorrow = new Date(today.getFullYear(), today.getMonth(), today.getDate() + 1);
+        time.textContent = fmtAt(d);
+        day.textContent = d.toDateString() === today.toDateString() ? t('time.today')
+          : d.toDateString() === tomorrow.toDateString() ? t('time.tomorrow')
+            : d.toLocaleDateString(LOCALE, { weekday: 'long', day: 'numeric', month: 'short' });
+        left.textContent = o.countdown === false ? '' : t('time.inDur', { dur: fmtDur(at - now) });
+      },
+      destroy() { document.removeEventListener('visibilitychange', onVisible); },
+    };
+  },
+};
+
 W.counter = {
   needs: ['tick'],
   create(box, { o, page, w }) {
@@ -137,8 +210,8 @@ W.counter = {
     let st = store.get(key, null) || { n: 0, day: new Date().toDateString() };
     const step = Number(o.step) || 1;
     const num = h('div', 'ct-n'), minus = h('button', 'pb', '−'), plus = h('button', 'pb main', '+'), reset = h('button', 'mini-btn', tp('Reset'));
-    box.style.setProperty('--q', o.color || '#a78bfa');
-    box.append(h('div', 'w-title', o.label || en('Counter'), reset), num, h('div', 'pomo-btns', minus, plus));
+    box.style.setProperty('--q', o.color || 'var(--gpuclock)');
+    box.append(h('div', 'timer-layout', h('div', 'w-title', o.label || en('Counter'), reset), num, h('div', 'pomo-btns', minus, plus)));
     // "Start from zero every day" also when the panel stays open over midnight (it is never rebuilt then)
     const fresh = () => { const today = new Date().toDateString(); if (o.daily !== false && st.day !== today) { st = { n: 0, day: today }; num.textContent = st.n; } };
     const set = (n) => { st.n = n; st.day = new Date().toDateString(); store.set(key, st); num.textContent = st.n; };
@@ -148,6 +221,88 @@ W.counter = {
     fresh();
     num.textContent = st.n;
     return { update: fresh };
+  },
+};
+
+W['water-intake'] = {
+  needs: ['tick'],
+  always: true,
+  create(box, { o, page, w }) {
+    const goal = Math.min(20_000, Math.max(1, Number.parseInt(o.goalMl, 10) || 2000));
+    const interval = Math.min(720, Math.max(0, Number.parseInt(o.reminderMinutes, 10) || 0)) * 60_000;
+    const key = 'water:' + page.id + '/' + w.id;
+    const text = source => I18n?.tc(source) ?? source;
+    const number = new Intl.NumberFormat(LOCALE);
+    const ml = n => number.format(n) + ' ml';
+    let state = PREVIEW ? null : store.get(key, null);
+    const save = () => { if (!PREVIEW) store.set(key, state); };
+    const total = h('strong', 'water-total');
+    const remaining = h('span', 'water-remaining');
+    const progress = h('progress', 'water-progress');
+    progress.max = goal;
+    progress.setAttribute('aria-label', text('Water intake'));
+    const render = () => {
+      total.textContent = ml(state.total) + ' / ' + ml(goal);
+      progress.value = Math.min(goal, state.total);
+      remaining.textContent = text('{amount} remaining').replace('{amount}', () => ml(Math.max(0, goal - state.total)));
+    };
+    const fresh = now => {
+      const day = now.toDateString();
+      if (state?.day === day && state.interval === interval) return;
+      state = { day, total: state?.day === day ? state.total : 0, interval, due: interval ? +now + interval : null };
+      save();
+      render();
+    };
+    const add = amount => {
+      const now = new Date();
+      fresh(now);
+      state.total += amount;
+      state.due = interval ? +now + interval : null;
+      save();
+      render();
+      if (!PREVIEW) haptic();
+    };
+    const quick = [250, 500].map(amount => {
+      const button = h('button', 'chip-btn', '+' + ml(amount));
+      button.type = 'button';
+      button.onclick = () => add(amount);
+      return button;
+    });
+    const custom = h('input', 'water-custom');
+    custom.type = 'number';
+    custom.inputMode = 'numeric';
+    custom.min = '1';
+    custom.max = '20000';
+    custom.step = '1';
+    custom.required = true;
+    custom.placeholder = 'ml';
+    custom.setAttribute('aria-label', text('Custom amount (ml)'));
+    const submit = h('button', 'chip-btn', text('Log water'));
+    submit.type = 'submit';
+    const form = h('form', 'water-form', custom, submit);
+    form.onsubmit = event => {
+      event.preventDefault();
+      if (custom.reportValidity()) {
+        add(custom.valueAsNumber);
+        custom.value = '';
+      }
+    };
+    box.append(h('div', 'w-title', text('Water intake')), total, progress, remaining,
+      h('div', 'water-quick', ...quick), form);
+    fresh(new Date());
+    render();
+    return {
+      update() {
+        const now = new Date();
+        fresh(now);
+        if (PREVIEW || !interval || state.total >= goal || +now < state.due) return;
+        state.due = +now + interval;
+        save();
+        buzz('0,180,110,180');
+        if (o.sound === true) chime(60);
+        toast(text('Time to drink water'), 'ok', '💧 ' + text('Water intake'), 6);
+      },
+    };
   },
 };
 
@@ -173,7 +328,7 @@ W.breathe = {
           ball.style.transition = `transform ${secs}s ease-in-out`;
           if (name === 'Inhale') ball.style.transform = 'scale(1)';
           if (name === 'Exhale') ball.style.transform = 'scale(.45)';
-          word.textContent = name;
+          word.textContent = tp(name);
         }
         count.textContent = Math.ceil(secs - t);
       },
@@ -213,7 +368,9 @@ W.quote = {
     const list = custom.length ? custom : QUOTES;
     const mins = Math.max(1, Number(o.minutes) || 30);
     const q = h('div', 'qt-q'), a = h('div', 'qt-a');
-    box.append(h('div', 'qt-mark', '“'), q, a);
+    const mark = h('div', 'qt-mark', '“');
+    mark.setAttribute('aria-hidden', 'true');
+    box.append(mark, q, a);
     let offset = 0, shown = -1;
     const pick = () => {
       const idx = (Math.floor(Date.now() / (mins * 60000)) + offset) % list.length;
@@ -235,22 +392,29 @@ W.checklist = {
     const key = `cl:${page.id}/${w.id}`;
     const day = () => new Date().toDateString();
     let st = store.get(key, null) || { day: day(), done: [] };
+    // Done used to be the item texts, so two rows with the same text toggled together. It is now the row
+    // indexes, so each row is its own task. A stored list of texts keeps showing what it showed before: every
+    // row whose text is in it stays ticked (both "Stretch" rows, when "Stretch" was ticked).
+    if (st.done.some((x) => typeof x === 'string')) {
+      const texts = new Set(st.done.filter((x) => typeof x === 'string'));
+      st.done = items.map((it, i) => (texts.has(it) ? i : -1)).filter((i) => i >= 0);
+    }
     const fresh = () => { if (o.daily !== false && st.day !== day()) st = { day: day(), done: [] }; };
     const head = h('span', 'w-sub');
     const list = h('div', 'cl-list');
     box.append(h('div', 'w-title', o.title || t('time.today'), head), list);
     const render = () => {
       fresh();
-      const n = items.filter((x) => st.done.includes(x)).length;
+      const n = items.filter((_, i) => st.done.includes(i)).length;
       head.textContent = `${n} / ${items.length}`;
       box.classList.toggle('all', n === items.length && n > 0);
-      list.replaceChildren(...items.map((it) => {
-        const done = st.done.includes(it);
+      list.replaceChildren(...items.map((it, i) => {
+        const done = st.done.includes(i);
         const row = h('button', 'cl-i' + (done ? ' done' : ''), h('span', 'cl-box', done ? icon('check') : ''), h('span', 'cl-t', it));
         row.addEventListener('click', () => {
           haptic();
           fresh();
-          st.done = st.done.includes(it) ? st.done.filter((x) => x !== it) : [...st.done, it];
+          st.done = st.done.includes(i) ? st.done.filter((x) => x !== i) : [...st.done, i];
           st.day = day();
           store.set(key, st);
           render();

@@ -97,3 +97,129 @@ test('the night screen keeps the chime silent', async ({ page }) => {
   await run(page, 'busy', 'idle');
   expect(await tones(page)).toEqual([]);
 });
+
+// A permission prompt can chime too (#497): two beeps, so it sounds different from the finish tune, once per prompt,
+// at the finish sound's volume.
+const ask = (page) => page.evaluate(() => window.PhoneBoxDemo.ask());
+
+test('a permission prompt plays two beeps once when approvalSound is enabled', async ({ page }) => {
+  await load(page, { approvalSound: true, finishSoundVolume: 50 });
+  await ask(page);
+  await expect(page.locator('#approval')).toBeVisible();
+  const t = await tones(page);
+  expect(t.map((x) => x.freq)).toEqual([880, 880]);
+  expect(t[0].peak).toBeCloseTo(0.2);
+  // the same prompt drawn again (as the next poll does) doesn't chime again
+  await page.evaluate(async () => (await import('/panel/main.js')).renderApproval());
+  expect(await tones(page)).toHaveLength(2);
+});
+
+test('without approvalSound a permission prompt stays silent', async ({ page }) => {
+  await load(page, {});
+  await ask(page);
+  await expect(page.locator('#approval')).toBeVisible();
+  expect(await tones(page)).toEqual([]);
+});
+
+test('a permission prompt that wakes the night screen stays silent', async ({ page }) => {
+  const NOON = new Date(2026, 0, 1, 12, 0, 0).getTime();
+  await page.clock.install({ time: NOON });
+  await load(page, { approvalSound: true }, { enabled: true, start: '11:00', end: '13:00' });
+  await expect(page.locator('body')).toHaveClass(/night/);
+  await ask(page);
+  await expect(page.locator('#approval')).toBeVisible();
+  await expect(page.locator('body')).not.toHaveClass(/night/); // the prompt still wakes the screen
+  expect(await tones(page)).toEqual([]);
+});
+
+// A notification can chime too (#1126): the option, or the notification's own "sound", which wins over the option.
+const notify = (page, extra = {}) => page.evaluate((x) => window.PhoneBoxDemo.emit('notify', { title: 'Deploy', text: 'live', ...x }), extra);
+
+for (const [name, display, extra, beeps] of [
+  ['stays silent by default', {}, {}, 0],
+  ['plays two beeps when notifySound is enabled', { notifySound: true }, {}, 2],
+  ['with sound true chimes with the option off', {}, { sound: true }, 2],
+  ['with sound false stays silent with the option on', { notifySound: true }, { sound: false }, 0],
+  ['with sound null follows the option', { notifySound: true }, { sound: null }, 2],
+  ['with a sound that is not true or false follows the option', {}, { sound: 'yes' }, 0],
+]) test(`a notification ${name}`, async ({ page }) => {
+  await load(page, { finishSoundVolume: 50, ...display });
+  await notify(page, extra);
+  await expect(page.locator('#toast')).toContainText('live');
+  const t = await tones(page);
+  expect(t.map((x) => x.freq)).toEqual(Array(beeps).fill(880));
+  if (beeps) expect(t[0].peak).toBeCloseTo(0.2);
+});
+
+test('notifications that arrive together chime once, and a paused panel does not chime', async ({ page }) => {
+  await load(page, { notifySound: true });
+  await notify(page);
+  await notify(page, { text: 'second' });
+  await notify(page, { text: 'third' });
+  await expect(page.locator('#toast')).toContainText('third');
+  expect((await tones(page)).length).toBe(2); // one chime: two beeps
+  await page.evaluate(() => { window.__tones.length = 0; window.onAppPause(true); });
+  await page.waitForTimeout(1600);
+  await notify(page, { text: 'while paused' });
+  expect(await tones(page)).toEqual([]);
+});
+
+test('a notification that wakes the night screen stays silent', async ({ page }) => {
+  await page.clock.install({ time: new Date(2026, 0, 1, 12, 0, 0).getTime() });
+  await load(page, { notifySound: true }, { enabled: true, start: '11:00', end: '13:00' });
+  await expect(page.locator('body')).toHaveClass(/night/);
+  await notify(page, { wake: true, sound: true });
+  await expect(page.locator('body')).not.toHaveClass(/night/);
+  expect(await tones(page)).toEqual([]);
+  // the chime kept quiet at night starts no window: the next one, right after, plays on the panel that is awake now
+  await notify(page, { title: 'Next', text: 'awake now', sound: true });
+  await page.clock.runFor(200);
+  await expect(page.locator('#toast')).toContainText('awake now');
+  expect((await tones(page)).length).toBe(2);
+});
+
+test('the Sound box shows only on notify rules, and a tick is saved in the rule', async ({ page }) => {
+  await page.goto('/panel/style.css');
+  await page.evaluate(() => { localStorage.clear(); localStorage.setItem('pb-demo-config', JSON.stringify({ night: { enabled: false }, shortcuts: [], display: {}, pages: [{ id: 'p', title: 'P', widgets: [] }],
+    rules: [{ id: 'a', name: 'A', when: 'always', then: 'notify', text: 'x' }, { id: 'b', name: 'B', when: 'always', then: 'push', key: 'k' }] })); });
+  await page.goto('/settings/#rules');
+  const box = page.locator('.rule').getByRole('checkbox', { name: 'Sound', exact: true });
+  await expect(box).toHaveCount(1);
+  await expect(box).not.toBeChecked();
+  await box.check();
+  await expect.poll(() => page.evaluate(() => cfg.rules.map((r) => r.sound))).toEqual([true, undefined]);
+});
+
+// WorkBuddy turns end as completed, stopped or failed (#701): a failure reads as one (an error toast, shown even with the
+// finish toast off), and a feed that went quiet (unknown) is not a finish, so it says nothing.
+const runWorkBuddy = (page, ...states) => page.evaluate(async (list) => {
+  const { notifyTransitions } = await import('/panel/main.js');
+  document.getElementById('toast').className = 'toast';
+  for (const status of list) notifyTransitions([{ id: 'workbuddy:toast-test', tool: 'workbuddy', name: 'Night build', status, recent: status !== 'unknown' }]);
+  const t = document.getElementById('toast');
+  return { on: t.classList.contains('on'), err: t.classList.contains('err'), ok: t.classList.contains('ok'), text: t.textContent };
+}, states);
+
+test('a WorkBuddy turn that completes shows the finished toast and chimes', async ({ page }) => {
+  await load(page, { finishSound: true });
+  const r = await runWorkBuddy(page, 'busy', 'completed');
+  expect(r.on && r.ok).toBe(true);
+  expect(r.text).toContain('Night build finished');
+  expect(await tones(page)).toHaveLength(3);
+});
+
+test('a failed WorkBuddy turn reads as a failure, not as finished', async ({ page }) => {
+  await load(page, { finishSound: true, finishToast: false });
+  const r = await runWorkBuddy(page, 'busy', 'failed');
+  expect(r.on && r.err).toBe(true);
+  expect(r.text).toContain('Night build');
+  expect(r.text).toContain('Failed');
+  expect(r.text).not.toContain('finished');
+  expect(await tones(page)).toEqual([]);
+});
+
+test('a WorkBuddy feed that goes quiet stays quiet', async ({ page }) => {
+  await load(page, { finishSound: true });
+  expect((await runWorkBuddy(page, 'busy', 'unknown')).on).toBe(false);
+  expect(await tones(page)).toEqual([]);
+});

@@ -11,6 +11,7 @@
   <a href="README.it.md">Italiano</a> ·
   <a href="README.pt.md">Português</a> ·
   <a href="README.pt-BR.md">Português (Brasil)</a> ·
+  <a href="README.ro.md">Română</a> ·
   <b>Nederlands</b> ·
   <a href="README.pl.md">Polski</a> ·
   <a href="README.ru.md">Русский</a> ·
@@ -49,7 +50,7 @@ Windows, Linux en macOS. Geen root, geen PhoneBox-account en geen clouddienst no
 <p align="center"><img src="hero-0.6.png" width="900" alt="PhoneBox op drie telefoons"><br>
 <sub>Voorbeeldindelingen met demogegevens.</sub></p>
 
-PhoneBox koppelt een schermvullende **Android-app** aan een lichte **desktop-agent**. Ontwerp je paneel in de visuele editor in je browser: **124 widgets**, **30 sjablonen**, meerdere pagina's en een live voorbeeld.
+PhoneBox koppelt een schermvullende **Android-app** aan een lichte **desktop-agent**. Ontwerp je paneel in de visuele editor in je browser: **140+ widgets**, **30 sjablonen**, meerdere pagina's en een live voorbeeld.
 
 ## Wat je kunt doen
 

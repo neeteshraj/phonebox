@@ -38,6 +38,64 @@ public static class Lan
 
     public static string Fingerprint(X509Certificate2 cert) => Convert.ToHexString(SHA256.HashData(cert.RawData)).ToLowerInvariant();
 
+    /// <summary>
+    /// The agent runs as a systemd or launchd service, which restarts it on its own: started by systemd (its parent is the
+    /// service manager, and INVOCATION_ID names the unit's run) or by launchd (its parent is launchd, PID 1, and
+    /// XPC_SERVICE_NAME holds the job's label; a Terminal shell has "0" there). A marker inherited by a shell does not count,
+    /// as the shell is the parent then. Never on Windows, where the agent starts at sign-in and nothing restarts it.
+    /// </summary>
+    internal static bool RunsUnderSupervisor(Func<string, string?>? env = null, Func<string?>? parentName = null)
+    {
+        if (OperatingSystem.IsWindows()) return false;
+        env ??= Environment.GetEnvironmentVariable;
+        parentName ??= ParentName;
+        if (OperatingSystem.IsMacOS())
+            return env("XPC_SERVICE_NAME") is { Length: > 0 } name && name != "0" && parentName() == "launchd";
+        return !string.IsNullOrEmpty(env("INVOCATION_ID")) && parentName() == "systemd";
+    }
+
+    /// <summary>The name of the process that started the agent (Linux: /proc; macOS: PID 1 is launchd), or null.</summary>
+    private static string? ParentName()
+    {
+        try
+        {
+            var ppid = getppid();
+            if (OperatingSystem.IsMacOS()) return ppid == 1 ? "launchd" : null;
+            return File.ReadAllText($"/proc/{ppid}/comm").Trim();
+        }
+        catch { return null; }
+    }
+
+    [System.Runtime.InteropServices.DllImport("libc")]
+    private static extern int getppid();
+
+    /// <summary>
+    /// Why a port cannot be opened on <paramref name="address"/> (every interface by default), or null when it can:
+    /// "reserved" (access denied: a port range Windows keeps for itself, or a program that holds the port exclusively),
+    /// "in-use" (another program listens on it) or "failed". Checked before the agent starts listening, so a bad Wi-Fi
+    /// port turns Wi-Fi off instead of stopping the whole agent, and a taken local port is explained (#710).
+    /// </summary>
+    public static string? PortProblem(int port, IPAddress? address = null)
+    {
+        try
+        {
+            // disposed also when Start fails in Bind (a supervised start probes again every five seconds)
+            var probe = new TcpListener(address ?? IPAddress.Any, port);
+            try { probe.Start(); }
+            finally { probe.Dispose(); }
+            return null;
+        }
+        catch (SocketException ex)
+        {
+            return ex.SocketErrorCode switch
+            {
+                SocketError.AccessDenied => "reserved",
+                SocketError.AddressAlreadyInUse => "in-use",
+                _ => "failed",
+            };
+        }
+    }
+
     /// <summary>Addresses the phone can try: private LAN IPv4 addresses first, then Tailscale (100.64.0.0/10).</summary>
     public static IReadOnlyList<string> Addresses()
     {
@@ -93,17 +151,30 @@ public static class Lan
         path == "/api/proxy" ||
         path == "/api/controls/spotify/state" || path.StartsWithSegments("/api/controls/spotify/action")
         || path == "/api/controls/plex/state" || path.StartsWithSegments("/api/controls/plex/action")
-        || path == "/api/controls/state" || path == "/api/controls/listen" || path.StartsWithSegments("/api/controls/radio-logo") || path.StartsWithSegments("/api/controls/command") || path.StartsWithSegments("/api/controls/obs")
+        || path == "/api/controls/state" || path == "/api/controls/levels" || path == "/api/controls/listen" || path.StartsWithSegments("/api/controls/radio-logo") || path.StartsWithSegments("/api/controls/command") || path.StartsWithSegments("/api/controls/obs")
         || path.StartsWithSegments("/api/state") || path.StartsWithSegments("/api/config") || path.StartsWithSegments("/api/art")
         || path.StartsWithSegments("/api/media") || path.StartsWithSegments("/api/volume") || path.StartsWithSegments("/api/system") || path.StartsWithSegments("/api/remote") || path.StartsWithSegments("/api/quotas")
+        || path == "/api/stocks" || path == "/api/stocks/minutes"
+        || path == "/api/guba"
         // the Synced lyrics widget: the playing track's lyrics (LRCLIB is asked only for a widget with its lookup on)
-        || path == "/api/lyrics" || path == "/api/wallpaper"
+        || path == "/api/lyrics" || path == "/api/wallpaper" || path == "/api/llamaswap"
+        // the MQTT widget: the connection's state, the time of its last message and a kind of error, nothing else (never the
+        // broker, the user name or a topic), and its actions, sent by id (the topics and payloads are set on this computer;
+        // the agent runs an action only for a widget that lists it with its control option on). The values come through the
+        // push store; /api/mqtt/test stays local
+        || path == "/api/mqtt/status" || path.StartsWithSegments("/api/mqtt/action")
+        // the Klipper printer widget: the printers' names, connection states and print states (read-only; /api/klipper/test stays local)
+        || path == "/api/klipper"
+        // the GitHub stars widget: repository names, star counts and their changes (read-only)
+        || path == "/api/github-stars"
+        // the Bambu printer widget: the printers' names, connection states and reports (read-only; /api/bambu/test stays local)
+        || path == "/api/bambu"
         || path.StartsWithSegments("/api/work") || path.StartsWithSegments("/api/procs") || path.StartsWithSegments("/api/run")
         || path.StartsWithSegments("/api/apps") || path.StartsWithSegments("/api/shortcuts/icon") || path.StartsWithSegments("/api/console") || path == "/api/dictate"
         // the Steam library widget: the list of installed games, an installed game's cover (the tiles' <img>), and starting a
         // game (off unless the asking widget, on an enabled page, allows it). /api/steam/games, the settings page's picker, stays local.
         || path == "/api/steam/library" || path == "/api/steam/cover" || path == "/api/steam/launch"
-        || path.StartsWithSegments("/api/widget") || path.StartsWithSegments("/api/calendar") || path.StartsWithSegments("/api/feeds") || path.StartsWithSegments("/api/photos") || path == "/api/camera" || path == "/api/spectrum" || path.StartsWithSegments("/api/docker") || path.StartsWithSegments("/api/obs") || path.StartsWithSegments("/api/discord") || path == "/api/steam" || path == "/api/steam/avatar" || path.StartsWithSegments("/api/batteries") || path.StartsWithSegments("/api/ha/states") || path.StartsWithSegments("/api/ha/toggle") || path.StartsWithSegments("/api/approvals") || path.StartsWithSegments("/api/sessions") || path == "/api/usage" || path.StartsWithSegments("/api/rules/pause") || path.StartsWithSegments("/api/phone/battery") || path.StartsWithSegments("/api/stream") || path.StartsWithSegments("/api/trackpad") || path == "/api/pair/claim" || path == "/api/wake/macs" || IsWebhook(path);
+        || path.StartsWithSegments("/api/widget") || path.StartsWithSegments("/api/calendar") || path.StartsWithSegments("/api/feeds") || path.StartsWithSegments("/api/photos") || path == "/api/camera" || path.StartsWithSegments("/api/sessions") || path == "/api/usage" || path == "/api/spectrum" || path.StartsWithSegments("/api/docker") || path.StartsWithSegments("/api/obs") || path.StartsWithSegments("/api/discord") || path == "/api/steam" || path == "/api/steam/avatar" || path == "/api/slack" || path == "/api/slack/refresh" || path.StartsWithSegments("/api/batteries") || path.StartsWithSegments("/api/ha/states") || path.StartsWithSegments("/api/ha/toggle") || path.StartsWithSegments("/api/approvals") || path.StartsWithSegments("/api/rules/pause") || path.StartsWithSegments("/api/phone/battery") || path.StartsWithSegments("/api/stream") || path.StartsWithSegments("/api/trackpad") || path == "/api/pair/claim" || path == "/api/wake/macs" || path == "/api/bridge/clipboard" || path == "/api/bridge/stream" || path == "/api/bridge/notification" || IsWebhook(path);
 
     /// <summary>
     /// The one Wi-Fi path that needs no key: a phone pairing without USB trades a one-time code for it (see

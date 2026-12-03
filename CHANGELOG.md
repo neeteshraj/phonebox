@@ -2,7 +2,846 @@
 
 ## Unreleased
 
+- AI sessions widget: a **Layout** option, Grid (as before) or List, one session per row with room for the whole title
+  (#1147, request by [Mabuti](https://github.com/Mabuti)).
+- Notifications can chime: a **Sound when a notification arrives** option (off by default) next to the finish and
+  approval sounds, with the same chime and volume, plus `sound` in `POST /api/notify` and a **Sound** box on `notify`
+  rules for single notifications. Quiet on the night screen and while the panel is paused; notifications that arrive
+  together chime once (#1126, #1145, [Varucard](https://github.com/Varucard)).
+- AI sessions: a WorkBuddy chat's own step checklist on its row (Settings › General › WorkBuddy › step list: Off, the
+  default, Compact with a bar of each step's state, or Full with every step listed). Step names go to the phone only
+  with **Show step and file names** on; at most 50 steps are sent (#1140, #1144, [elong365](https://github.com/elong365)).
+
+## 0.10.9 — 2026-12-03
+
+- **GitHub stars** widget (AI & code): the star counts of up to 8 public repositories you list in its options, with
+  the change today and over the last 7 days. The agent asks `api.github.com` only while the widget is on an enabled
+  page, each repository at most every 20 minutes, and waits for GitHub's reset when the hourly limit runs out; a
+  private, mistyped or missing repository shows as not found. One count per day is kept on the computer for the
+  changes (#1133).
+- Simplified Chinese: standard hardware terms in the GPU cards and charts (功耗, 显存, 共享内存), the moon phases, and
+  the gaps in widget options, audio and OBS controls filled; the driver version and "then {title} at {time}" in Next
+  Up are now translated in every language (#1138, [DaliBerr](https://github.com/DaliBerr)).
+- Android **Wake the PC**: on phones that refuse to bind a socket to the Wi-Fi network (HyperOS, for one), the magic
+  packet now leaves from the phone's own address on that network instead of not at all, and a failed send is written to
+  the log (tag `PhoneBox`) instead of being silent (#1135, report and diagnosis by
+  [jrevenga](https://github.com/jrevenga)).
+- **Bambu Lab printer** widget (Web & data): each Bambu Lab printer on the local network with its state, progress,
+  time left, finish time, layer, file and temperatures, from Settings › General › Bambu Lab printers. Off by default
+  and read-only: the agent reads only the printer's report over its own MQTT over TLS and asks only while a widget
+  shows it. The first **Test** only reads the printer's certificate and shows it; the access code goes on the second
+  press, to that certificate only, and a changed certificate is an error, never pinned again silently. The phone never
+  gets an address, serial number or code (#1064, #1075, [onderlapcin](https://github.com/onderlapcin)).
+- **Klipper printer** widget (Web & data): printers that run Klipper with Moonraker, such as the Snapmaker U1 or a
+  Voron, with their state, progress, time left, finish time, layer, file, each tool head's filament and the
+  temperatures; a compact view at 3 × 2 and smaller. Off by default and read-only (no G-code), asked only while a
+  widget shows a printer, local addresses only (a name that resolves to a public address is refused before anything
+  is sent), and the optional Moonraker API key is write-only and never reaches the phone or the log (#1087, #1088,
+  [AhmetErciyas](https://github.com/AhmetErciyas)).
+- Settings › Updates: a **See changelog** button shows what is new between the installed version and the latest
+  release, newest first, read from GitHub only when the dialog opens and shown without any HTML from the notes (#1090,
+  #1092, [chareca](https://github.com/chareca)).
+- **Discord quick view** and **Discord ping ticker** widgets: the active chat's latest messages without opening the
+  Discord widget's chat tab, and a ticker of recent pings that can be cleared per widget; the ping text is off by
+  default (#1076, [akiistaken](https://github.com/akiistaken)).
+- **Rotate through the pages automatically** (Settings › Display › Page switching, off by default): the panel steps
+  through the chosen pages every few seconds (minimum 5), with no countdown, vibration or wake; a step that can't
+  happen now is skipped. Rules and webhooks still interrupt it, the burn-in dim still comes on, and with rules paused
+  the panel goes home as before (#971, #972, [Simaski17](https://github.com/Simaski17)).
+- **White** theme (Settings › Display): high-contrast text, controls and charts on white, with distinct status
+  colours, multi-series charts told apart by line style, and the wallpaper, artwork and accent kept; every template is
+  checked for contrast (#383, #1026). An optional **E-ink screen** setting, for any theme, turns off pulsing, motion and
+  text shadows, changes pages without animation, slows visual updates and skips the live audio levels (#383, #1027,
+  [e-dewailly](https://github.com/e-dewailly)).
+- **Swap** on Linux and macOS: used / total swap as a metric tile, a gauge, a chart series and a bar in Memory &
+  disks; a small swap is shown to the hundredth of a GB, and a computer without swap records no zeros (#1007,
+  [macaury](https://github.com/macaury)).
+- WorkBuddy in AI sessions (Settings › General › WorkBuddy, off by default): a chat's task progress (`3/7`) and the
+  last turn's change counts (`3 files · +127 −40`); step and file names only with a second switch (#852, #853,
+  [elong365](https://github.com/elong365)).
+- Slack widget: a refresh button asks Slack now; a tap joins a poll that is already running and never shortens a
+  rate-limit wait (#949, #955, [Captain-Sangam](https://github.com/Captain-Sangam)).
+- Now Playing: a quick swipe that starts on the position bar or the volume turns the page; a tap still seeks, and a
+  press held for about 300 ms arms the scrub or the volume drag (#881, #948,
+  [MarioSousa00](https://github.com/MarioSousa00)).
+- Now playing without a length (Firefox's own player on Linux): no "0:00 / 0:00", and on Linux a playing player that
+  reports a length comes first, while the shown player stays as long as it plays (#932, #937,
+  [mikicolmena](https://github.com/mikicolmena)).
+- Settings: the index's areas can be closed and stay closed; opening a setting in a closed area shows it for that
+  visit only, and an area name matches the filter only from the start of a word (#1058,
+  [OtosanX](https://github.com/OtosanX)).
+- Phone app updates: after a failed install the agent waits (1, 5, then 15 minutes) instead of installing again every
+  minute, also when the phone drops off adb in between, and logs each new try (#1065,
+  [rbferreira](https://github.com/rbferreira)).
+- macOS: the agent no longer dies with SIGHUP under launchd when stopping a program leaves a stopped child behind
+  (#1030, #1032, [GauravRatnawat](https://github.com/GauravRatnawat)).
+- Note widget: the editor opens at the top of the screen, and on a phone in landscape it is compact (three lines
+  beside the buttons), so the on-screen keyboard no longer covers it (#1110, report by
+  [Varucard](https://github.com/Varucard)).
+- Linux Now Playing: a live stream in Chromium (a YouTube live, for example) shows the live screen, with no times and
+  no seeking, instead of a timeline that jumped back every few seconds. Chromium reports such a stream's length as
+  "no end" (#1113, #1115, [claytonweme](https://github.com/claytonweme)).
+- Community add-ons: PhoneBox Reminders (Windows), reminders written in a note on the panel (#1114,
+  [Varucard](https://github.com/Varucard)).
+- Settings: keys and tokens (the Wi-Fi and webhook keys, Home Assistant, OBS, Discord, Spotify, Plex and Immich) are
+  left out of `GET /api/settings` for every caller but the settings page, as Steam's key already was. A save without a
+  key keeps the stored one, `""` clears it, and a key bound to an address is not sent to a new address by a client that
+  never had it. This keeps keys out of plain reads by add-ons and scripts; it is not a login (#1018, #1122,
+  [kumarankitmaurya](https://github.com/kumarankitmaurya)).
+- Android: the app's data, including the keys to your paired computers, is left out of Android backups and transfers to
+  a new phone, so a restored or new phone has to be paired again (#1125,
+  [kumarankitmaurya](https://github.com/kumarankitmaurya)).
+- Phone bridge: the Contacts permission is asked for only on Samsung phones, the only ones whose call notifications
+  need a name looked up (#1124, [kumarankitmaurya](https://github.com/kumarankitmaurya)).
+- Shortcut icons: an `.exe` or `.lnk` on a OneDrive-synced Desktop gets its icon; only App Execution Alias stubs are
+  refused (#962, [susantedit](https://github.com/susantedit)).
+- Media remote: a **Show media sources** option (off by default) puts a row of letter badges for the players the
+  Control Deck lists in the widget's header. A tap only chooses the player, through the same choice as the Media
+  sources widget, and playback stays as it was; the row hides for a pinned player or with fewer than two players. Only
+  Windows lists more than one player today (#1043, #1046, [Mtatle](https://github.com/Mtatle)).
+
+## 0.10.8 — 2026-12-02
+
+- Docker widget: with both Docker and Podman installed, Podman's containers show again. The agent asked `docker`
+  first and moved on to `podman` only when `docker ps` failed, so a running Docker with no containers hid every
+  rootless Podman one, without an error. When the first command finds none, the other is asked too, and used for start /
+  stop / restart when it has some (#1074, report by [jara505](https://github.com/jara505)).
+- Night screen flashlight: a **Flashlight on the night screen** option (off by default, under Night mode) puts a small
+  icon under the night clock that lights the phone's flash, or a white screen at full brightness on a phone without
+  one. It goes out after 1, 5 or 15 minutes, on a tap anywhere, when the night screen ends or when the app leaves the
+  screen; no camera permission is needed (#369, #1073, [baraamoh18](https://github.com/baraamoh18)).
+- Calendar widget: ‹ and › next to the month's name show the previous and next months; tapping the name, or a minute
+  without a touch, goes back to the current one (#1071, [kaozteamx](https://github.com/kaozteamx)).
+
+## 0.10.7 — 2026-12-02
+
+- Night mode in a dark room: the night screen now comes on when the room goes dark quickly. A light sensor reports only
+  when the light changes, and the panel passed a reading on at most every 0.7 s (a small change every 10 s), dropping
+  the rest; when the light fell fast, the last reading (0 lux) was dropped and none came after it, so the panel never
+  saw the room go dark. The latest held-back reading is now sent once its time comes, and the same goes for the light
+  coming back (#1063, report by [amirabasalinaghi](https://github.com/amirabasalinaghi)).
+
+## 0.10.6 — 2026-12-02
+
+- Agent memory: reading Codex sessions no longer takes gigabytes. On its first look at a rollout written in the last
+  three hours (at every start, whether or not a sessions widget is shown), the agent held the whole file several times
+  over; a 44 MB rollout cost 356 MB. It now reads a block at a time and parses only the lines with a counter, so the same
+  file costs a few megabytes, and a single record over 4 MB (base instructions, tool output) is skipped unread. The agent
+  also uses the workstation garbage collector instead of the server one, which kept a heap for each core (#1048, report
+  by [BrannMojLop](https://github.com/BrannMojLop)).
+- Antigravity, Linux: a signed-in `agy` is read again. Its sign-in lives in the Secret Service, which `agy` skips in a
+  session marked as remote over SSH, and the agent marked every run that way outside Windows, so the card said to sign
+  in. The agent now asks the Secret Service over D-Bus whether an unlocked item for `agy` is there (its presence only,
+  never the secret) and then runs `agy` as it is, as on Windows since #910 (#1049, report by
+  [h-amirabadi](https://github.com/h-amirabadi)).
+- Now playing: a volume drag that ends on the value it began on no longer leaves the slider held. Until the app
+  restarted, the slider stopped following the computer's volume and no swipe wrapped from the last page to the first;
+  the drag now also ends when the finger lifts (#1054, [usr577](https://github.com/usr577)).
+- Battery care: a USB battery reminder also waits while the permission prompt or a session's details are open, and is
+  no longer dismissed unseen behind them (#1050, [OtosanX](https://github.com/OtosanX)).
+
+## 0.10.5 — 2026-12-01
+
+- Android: while the computer can't be reached, the panel asks for it less often. Its live connection waits 2, 4, 8,
+  16 and then 30 s between attempts instead of 2 s, and its fallback poll waits 2, 4, 8 and then 10 s instead of 1 s;
+  both go back to normal on the first answer (the live connection also when you come back to the app). The app also
+  logs its open file descriptors by kind (socket, pipe, memory and so on; counts only, never a name) each time the
+  count passes 1000 and every 500 after, and after a restart it logs how the previous run ended and its last count, in
+  `adb logcat -s PhoneBox`. This is for a phone that Android stopped for holding too many file descriptors after hours
+  with the computer off; the cause is not found yet (#1035, report by [zmftl](https://github.com/zmftl)). Pairing now
+  also closes its connection when the code is refused or the certificate is wrong.
+- macOS: the agent no longer stops for good when the Wi-Fi drops. While an adapter went away or came back, reading
+  the network interfaces for the network meter threw, and that one failed reading stopped the whole agent; it is now
+  skipped (the meter keeps its last value, `agent.log` says so once with the exception's type) and read again a
+  second later. Should a background service still fail, the agent names it in `agent.log` with the exception's type
+  and stack trace, and exits with code 70 instead of 0, so the launchd agent and the systemd service start it again
+  (#1008, report by [sellonify](https://github.com/sellonify)).
+- Calendars: an event's time zone is now found whichever way the feed names it. Outlook and Exchange feeds name zones
+  the Windows way (`Eastern Standard Time`), Google and Apple feeds the IANA way (`America/New_York`), and the agent
+  only knew its own system's kind: on macOS and Linux an Outlook event, and on Windows a Google or Apple event in a
+  named zone, showed at its wall-clock time in your zone instead of being converted. A table from the Unicode CLDR
+  maps one kind to the other (#1040, report by [cdiazmo](https://github.com/cdiazmo)).
+- Home Assistant dashboard: an open dashboard no longer loads again every few minutes, nor when the phone turns upright
+  or back. With a `.local` address the agent asked Windows for any address of the name, which often answered with its
+  IPv6 addresses alone; the IPv4 address to try then came and went, and each change built the panel's pages again. The
+  agent now asks for IPv4 and keeps the address it found when a lookup finds none (for six hours at most), and the widget reads the addresses to
+  try without the pages being built again. When the pages are built again anyway (turning the phone, another page or
+  language), the open dashboard moves to the matching widget on the new pages instead of loading and signing in again (with none there, it is closed); a WebView older than
+  Chromium 133 loads it again, as before (#965, [dancho12](https://github.com/dancho12)).
+- Idle return: a swipe that starts on a Custom HTML widget no longer starts the "Back to Home" countdown on arrival.
+  Its touch stays inside the widget's frame, so the panel never saw it; a page change the panel did not make itself
+  now counts as a touch, and so does a tap inside a Custom HTML widget while its page is on screen (it only restarts
+  the idle timer). Switches by rules, webhooks or the idle return itself still leave the timer alone (#1015, report by
+  [Juyn](https://github.com/Juyn)).
+- macOS, AI quotas: the Claude card no longer disappears when Claude Code's Keychain item holds no claude.ai sign-in
+  (only MCP sign-ins, say); it says so, and `agent.log` names once what the item holds, by its top-level key names
+  and never a value. The token is still only read, never refreshed (#994, report by
+  [lucahenke](https://github.com/lucahenke)).
+- AI quotas: the Claude card no longer disappears for up to three minutes after an agent restart when the last
+  reading (`claude-quota.json`) is missing or unusable while the previous run's schedule still says to wait. The card
+  stays with "Checking Claude usage; next check at HH:mm" until then, and still no request goes to Anthropic before
+  that time (#1012, report by [doguknm](https://github.com/doguknm)).
+- Settings: a grouped index of every setting beside one open setting, at `#s/<area>/<setting>` (Back and bookmarks
+  work), each closed entry showing its state (secrets never, only "On" / "Off" or an allowed value such as the
+  weather city) and a filter over names and values. The six old section addresses, the landing page and the single
+  Save are unchanged, and a save or a language change keeps your place (#967, #996,
+  [Pacoaldev](https://github.com/Pacoaldev)).
+- Next alarm widget (Time, phone app only): the phone's next alarm, the one in the status bar, with today, tomorrow or
+  the weekday and an optional countdown. A tap opens it in the app that set it (or the Clock app's alarm list), and +
+  opens the Clock app's new-alarm screen. The alarm is read on the phone, every 15 s and when the panel comes back, and
+  never sent to the computer; the only new permission is `SET_ALARM`, which the Clock intents need (#1003, #1036,
+  [Akram-Atassi](https://github.com/Akram-Atassi)).
+- Panel: the app opens on the home page (the device's own from **Settings › Phones**, else the one in **Page
+  switching**) instead of always on the first page. A layout that changes while the app runs keeps the page showing,
+  as before, and goes to the home page only when that page is gone (#1017, report by
+  [muditdua](https://github.com/muditdua)).
+- Slack widget: a **Toast for new mentions and messages** option (off by default) shows one toast per new unread
+  item, naming the sender and the conversation only, never the text. Items already there when the option is turned on
+  count as seen, and two or more new items make one summary toast (#949, #954,
+  [Captain-Sangam](https://github.com/Captain-Sangam)).
+- Rules: a **calendar event starts in N minutes** condition (10 by default, 1–120, optionally matched by title), true
+  from N minutes before the start until the start; all-day events don't count, and a `notify` rule fires at most once per
+  event (its cooldown still applies), also when windows overlap (#982, #995, [Varucard](https://github.com/Varucard)).
+- Simplified Chinese: machine-translated strings rewritten and the terms made consistent across the panel and the
+  settings (#1010, [markyu92](https://github.com/markyu92)).
+- Battery care: **USB battery reminders** (off by default) for panels charged over a USB cable without a smart plug.
+  At the upper limit the panel asks you to unplug, at the lower limit to plug in again, with **Snooze for 15 minutes**,
+  **Mute until next USB connection** and an optional three-second auto-dismiss. They arm only on a panel connected over
+  USB, stay quiet while automatic switching is on, and wait while the night screen or dimming is showing. Nothing new
+  leaves the phone (#653, #1045, [OtosanX](https://github.com/OtosanX)).
+
+## 0.10.4 — 2026-11-30
+
+- Weather: a **Show humidity** option (off by default) adds the relative humidity after the feels-like temperature,
+  from the same Open-Meteo request, so nothing new leaves the phone; a forecast without the value shows nothing
+  (#977, request by [Varucard](https://github.com/Varucard)).
+- Windows: the network meters no longer count the same traffic four to six times. Since .NET 9, the adapter list
+  also holds the filter layers Windows stacks on an adapter (WFP, QoS Packet Scheduler, Npcap) and the hidden WAN
+  Miniports; they look like connected Ethernet and a filter layer carries its adapter's own counters. The agent now
+  asks Windows which rows are filter interfaces and never counts them, leaves rows that are neither hardware nor
+  have a connector out of the automatic choice, and drops the filter rows from the list in Settings › General › Ping
+  (#968, #169, #636, reports by [gaoshuo19980828](https://github.com/gaoshuo19980828) and others).
+- Claude Code in WSL: with **Also watch Claude Code in WSL** on, *Install hook* also writes PhoneBox's hooks into the
+  running distros' `~/.claude/settings.json` (only where `~/.claude` exists; a stopped distro is never started), so
+  permission cards, withdrawing a card answered in the terminal and **Reply from the phone** work there too. The
+  hook reaches the agent on `127.0.0.1`, which needs WSL's mirrored networking; *Remove hook* takes them out again
+  (a stopped distro is not started for it: its hook stays recorded and Remove says so, until the distro runs and
+  Remove is pressed again), and a symlinked file is never written through (#876, #824,
+  [jonathandbdb](https://github.com/jonathandbdb)).
+- Control Deck: the power buttons no longer overlap in a narrow widget; the grid scrolls, and a vertical drag that
+  starts on Sleep or Shut down scrolls it instead of holding the button (#940, [IzhanGV](https://github.com/IzhanGV)).
+- Listen to PC audio on Windows: **Settings › Control Deck › Output to listen to** chooses which output is captured
+  (the default unless one is picked), so a virtual cable can feed only the phone. A chosen output that is not
+  connected answers "unavailable" instead of falling back to the default, and a change of output ends the stream
+  (#884, part of #879, [jassu-Workspace](https://github.com/jassu-Workspace)).
+- **Slack** widget: unread mentions and direct messages through your own Slack app and user token, which stays on
+  the computer (write-only in Settings, never sent to the phone). Read-only and off by default; message text only with
+  the widget's **Show message text** option, enforced by the agent, and dropped on the phone and the agent once the
+  list is over an hour old; links show as their host only. Settings warns about scopes beyond the ones needed
+  (#901, #949, [Captain-Sangam](https://github.com/Captain-Sangam)).
+- Now Playing: an **Align** option, as the Clock has. **Center** puts the cover with the track, a shorter progress
+  bar, and the buttons with a shorter volume row in the middle of the card. **Start** (the default) keeps today's
+  layout (#987, #989, [chareca](https://github.com/chareca)).
+
+## 0.10.3 — 2026-11-30
+
+- Settings: **Connect Spotify** no longer looks like it does nothing. Saving rebuilt the section, which closed the
+  Spotify part and put the sign-in link at the top of the Control Deck card, out of view; now the part stays open and
+  the link appears under its buttons. The redirect address is shown from the start, with click to copy, since
+  Spotify asks for it when the app is created, and **Check Spotify connection** says "Not connected" instead of
+  sending you to the desktop settings you are already in (#914, #933, reports by [Ruu-D](https://github.com/Ruu-D)
+  and [herbet1020](https://github.com/herbet1020)).
+- Phone app updates: an update now only replaces the app on a phone that has it. A phone on adb without the app,
+  such as a second phone or an Android TV with network debugging on, was given a first install when it was the one
+  chosen in **Phone to use**; now it is skipped, the log names each phone the update skips and why, and the
+  update says so when no phone with the app is connected. **Install the phone app** stays the only way to install it
+  (#951, report by [harafuhub](https://github.com/harafuhub)).
+- Now Playing: seeking with the arrow keys or Page Up / Page Down while a song plays works again. The panel sent a
+  position with a fraction, which the agent refused, so the song stayed where it was; every seek from the bar is now
+  sent in whole milliseconds (#939, [IzhanGV](https://github.com/IzhanGV)).
+- Panel: swiping past the last page to the first one (or back from the first to the last) no longer cuts straight
+  to it: the page slides out and the other one slides in, in the swipe's direction, as a page turn does. With reduced
+  motion it stays a plain jump (#956, report by [Lincoln-Murray](https://github.com/Lincoln-Murray)).
+- Pages: a widget can be on one screen only. In a page's custom upright layout, **Leave off landscape** and **Leave
+  off upright** hide a widget on that screen and the list below the canvas puts it back; a widget on both keeps one
+  set of options. The page stays open when the phone rotates. Older phone apps show a widget left off landscape on
+  both screens, and a widget left off upright only on landscape (#897, #905, [OtosanX](https://github.com/OtosanX)).
+- **Pi and Gentle Shell permission prompts** (Settings › General › AI coding agent permission prompts › Pi, off by
+  default): every `bash`, `write` and `edit` call of the agent — a read-only command like `pwd` included — now waits
+  for **Allow** or **Deny** on the phone, like the other coding agents. *Install hook* writes a small Pi extension
+  into Pi's and Gentle Shell's extensions folders (`~/.pi/agent/extensions` and
+  `~/.gentle-shell/agent/extensions`) and *Remove hook* deletes it; a folder that is not there is never created, and
+  with neither folder present *Install hook* reports an error naming both instead of claiming success. With no phone,
+  no answer before the card's seconds run out, or PhoneBox closed, the call goes ahead as usual, so an unreachable
+  phone can never wedge the agent, and reading or any other tool is never sent. Each agent has its own switch and its
+  own label on the card (#904, [Pacoaldev](https://github.com/Pacoaldev)).
+- **Shortcuts grid**: a key whose custom icon image was uploaded now shows that picture in Settings › Shortcuts, as
+  the phone's key already did, instead of keeping its emoji; the grid asks only for an uploaded picture, so a
+  program's own icon never stands in for the emoji, and only for the keys that have one, so no request is answered
+  with a 404 on every load, save, Revert or Apply JSON. A picture the browser cannot decode (a damaged file, an SVG it
+  refuses) leaves the emoji on the card instead of the broken-image glyph, and is not asked for again (#921, [Pacoaldev](https://github.com/Pacoaldev)).
+- Linux, Device batteries: a mouse or keyboard on a Logitech receiver no longer shows as "This laptop". UPower's
+  device type now decides the kind before the `battery_` name does, a battery that supplies no power is a peripheral,
+  a phone gets the phone icon, and UPower's `computer` kind is "other" (#936, [0xTankBuilds](https://github.com/0xTankBuilds)).
+- Phone app install and update: only for the Android user on the phone's screen. Without that, Android installed the
+  app for every user and profile, so it also appeared in Samsung's Dual Messenger and Secure Folder; an app that is
+  only in such a profile is now left alone by updates, and the log says so (#960, report by
+  [harafuhub](https://github.com/harafuhub)).
+
+## 0.10.2 — 2026-11-30
+
+- **Prayer times** widget (Time category): computes the five daily Islamic prayer times offline in the panel with a
+  live countdown to the next prayer, optional Sunrise row, six calculation methods (MWL, ISNA, Egyptian General
+  Authority, Umm al-Qura with 120-minute Isha in Ramadan (90 where the phone's WebView lacks the Islamic calendar), Diyanet, Karachi), Standard / Hanafi Asr, high-latitude
+  fallback rules (angle-based or middle of the night), and `weather.lat`/`weather.lon` by default with per-widget
+  coordinate overrides; nothing goes online (#843, #845, [moaazali3](https://github.com/moaazali3)).
+- Linux, All apps follow-ups to #841: launcher names, icons and TryExec paths have their escapes read (`My\sApp`
+  is "My App"), and control characters in a name show as spaces; a `DBusActivatable=true` launcher without an `Exec`
+  line is listed when its file name is a valid bus name (gio starts it over D-Bus); `OnlyShowIn`/`NotShowIn` are
+  decided by the session's first desktop either list names, as GLib does; a `TryExec` found on PATH (`/bin:/usr/bin`
+  when PATH is unset) must be an executable file; an SVG icon that failed to draw is tried again after 10 s instead
+  of 60 s, so the phone's retry gets it; and opening an app stops waiting for the launcher tool when the phone's
+  request goes away, on macOS too (#888, [mikicolmena](https://github.com/mikicolmena)).
+- Linux: the **Spectrum bars** widget works, behind **Show sound levels on Linux** (off by default, as for the level
+  meters). While the widget is on screen, the agent reads the default output's monitor with `parec` (PipeWire only;
+  the capture is never moved or first linked to a microphone), analyzes it in memory and sends only the 48 band levels,
+  as on Windows; it follows a new default output. The switch's hint, the widget's description and its message on a
+  computer that can't capture say so, in all 24 languages (the Korean message read "sending Windows message")
+  (#854, [mikicolmena](https://github.com/mikicolmena)).
+- Linux: the app mixer no longer lists **speech-dispatcher-dummy**. Speech-dispatcher's placeholder module (no speech
+  synthesizer set up) holds a silent stream open for as long as the daemon runs; a real voice such as espeak-ng is
+  still listed (#915, [mikicolmena](https://github.com/mikicolmena)).
+- Linux, Now Playing follow-up to #833: the player shown and the snapshot the phone sees are published as one value,
+  so a pause or a button can no longer reach a player that a poll switched to between two reads (#913,
+  [mikicolmena](https://github.com/mikicolmena)).
+- Agent: a helper tool's pipes (`pactl`, `playerctl`, `busctl` and the others run through the same runner) are closed as
+  soon as the tool returns, instead of when the garbage collector next runs (#912, [mikicolmena](https://github.com/mikicolmena)).
+- Windows: the Antigravity quota card works again with a signed-in Antigravity CLI. Since 0.10.0 the agent ran `agy`
+  as if over SSH, so that a CLI without a sign-in would not open a browser (#861), but agy then skips Windows
+  Credential Manager, where its sign-in is kept, and the card said "Not signed in to Antigravity CLI". Now the agent
+  checks whether Credential Manager holds agy's sign-in (`gemini:antigravity`, its presence only) and then runs agy as
+  it is; without one, agy runs as before, so a CLI without a sign-in still doesn't open a browser.
+- **Answer Claude Code's questions on the phone** (Settings › General, off by default; #874,
+  [chareca](https://github.com/chareca)): a Claude Code question (`AskUserQuestion`) with one question and one set of
+  choices shows the choices as buttons on the phone, and the pick goes back to Claude Code through the permission hook
+  (`decision.behavior` "allow" with `updatedInput.answers`). A second switch, also off by default and offered only
+  while the first one is on, adds a field for a typed answer, which Claude Code acts on like a reply (#830). Several
+  questions, a multi-select question or an unknown field keep the text card; with no phone or no answer the question
+  stays on the computer. Codex, WorkBuddy and Cursor are unchanged. A question card with choices, Claude Code's or OpenCode's,
+  no longer says "Answer it in the terminal". Tried with Claude Code 2.1.332.
+- Linux: **Listen to PC audio** works, behind its own **Allow PC audio listening** switch on Linux
+  (`controls.linuxListening`, off by default, so an `allowListening` turned on before Linux could listen does not start
+  capture; the hint says KDE Plasma's tray shows it as microphone use, in all 24 languages). It streams the default
+  output's monitor through `parec` (PipeWire only; the capture is never moved or first linked to a microphone) as
+  16-bit stereo, without the silence, at most to two phones, as on Windows; parec stops as soon as the phone leaves, and
+  a slow phone's oldest packets are dropped. On both systems the agent now listens only for a phone that shows a
+  Listen to PC audio widget on an enabled page (the panel names it with `widget=`), and PRIVACY.md has a row for
+  listening. **Listening needs the updated phone app:** the panel ships in the app, and an older one doesn't name its
+  widget, so with only the agent updated it gets "Listening is unavailable", on Windows too, until the app is updated
+  (#855, [mikicolmena](https://github.com/mikicolmena)).
+- Windows: monitors are asked for their brightness (DDC/CI) only while a **Display brightness** widget is on an
+  enabled page. Before, any Control Deck widget on screen, such as a volume or the mixer, or the open settings page
+  asked every 30 seconds, and some monitors and drivers blank the screen for a moment on that traffic. The monitor list
+  itself is still read; a brightness widget added later gets its levels at once (#902).
+- Turkish: the Notifications widget's Clear button reads "Temizle" instead of "Açık." (the sky), and "Closed",
+  "Pomodoro", "Close session details", "Untick everything every day", "I am away from the PC", "Connect Spotify",
+  "Move earlier" and a few others say what they mean; 32 short labels lost a period the English doesn't have (#926,
+  report by [doguknm](https://github.com/doguknm)).
+- Setup: Xiaomi, Redmi and POCO need *USB debugging (Security settings)* and a restart for wake-up and keep-awake, and
+  MIUI's own confirmation for installs over USB; both are in SETUP.md, with the log lines that point to them (#927,
+  report by [doguknm](https://github.com/doguknm)).
+
+## 0.10.1 — 2026-11-29
+
+- Linux: **Now Playing shows the player that is playing.** It read playerctl's default player, which without playerctld is
+  simply the first one on the bus, so a paused browser tab hid the music playing in Spotify or VLC, and play/pause,
+  next and the timer's pause went to the tab. Every player is read now; the one shown stays while it plays, and the
+  controls go to it. VLC, KDE Connect and Plasma Browser Integration read as "VLC", "KDE Connect" and
+  "Browser" (#833, [mikicolmena](https://github.com/mikicolmena)).
+- Settings page: it works again when it was last left on **Pages › Live preview**. In 0.10.0 the page showed but its
+  script stopped while loading, so the sidebar links, Save and Revert did nothing until the stage was switched back
+  in the browser's storage. A browser test now opens the page with the live preview saved (#889, #882,
+  [Pacoaldev](https://github.com/Pacoaldev); report by [summerchoojk](https://github.com/summerchoojk)).
+- **Gentle Shell sessions** (Settings › General › Gentle Shell sessions, off by default): Gentle Shell, the Pi-based
+  harness with its own agent folder (`~/.gentle-shell/agent`), shows its sessions on the AI sessions widget as their
+  own entry next to Pi's, read the same way and with its own title switch. Turning it off forgets what was read; a
+  folder Pi is pointed at too is listed once (#860, #883, [Pacoaldev](https://github.com/Pacoaldev)).
+- The Steam friend activity widget no longer shows `nullnull` under its title when there is no error (#877, #878,
+  [AndoniRueda](https://github.com/AndoniRueda)).
+- iOS: the pairing screens use narrower side margins on compact iPhones such as the iPhone 8 (#885,
+  [egortegas94](https://github.com/egortegas94)).
+
+## 0.10.0 — 2026-11-29
+
+- MQTT follow-up to the first step (#739, [t7spotter](https://github.com/t7spotter)): a broker that accepts the login and
+  then drops the connection (a duplicate client ID, an access list) is retried more and more slowly instead of every
+  5 seconds, and the log notes it once: the wait starts over after a connection has held for a minute or when the
+  settings change. A broker address with a control character in it is now reported as an address problem instead of
+  being cleaned into a host name. The settings text no longer says nothing is published (the broker publishes the last will, if set) and says a
+  retained message is delivered when a device subscribes, in all 24 languages.
+- **MQTT, first step** (Settings › General › MQTT, off by default): the agent can hold a connection to an MQTT broker:
+  TCP or WebSocket, TLS, client id, user name and password, keep-alive, clean session, a last will and a **Test**
+  button. The certificate is always checked: a broker with its own certificate is trusted through a CA file or a
+  pinned SHA-256 fingerprint, and there is no switch to skip the check. The password is write-only (the settings
+  page never gets it back, and it never reaches the phone, the log or the status), and a retained last will is
+  off with a warning. `GET /api/mqtt/status` reports only the state, the time of the last message and a kind of
+  error, and is local only. This step only connects; subscriptions, a widget and publish actions follow in the
+  entries below. The agent now includes the MQTTnet client library (#732, #739,
+  [t7spotter](https://github.com/t7spotter)).
+- Android: a request that takes the computer several seconds to answer no longer reads as "Computer connection
+  unavailable". The app gave up on every request after 4 seconds, even when the panel was willing to wait longer:
+  the Control Deck's sound widgets (Output selection, Device volume, Emergency mute) wait up to 15 seconds for a
+  computer whose audio devices are slow to list, and now the app waits as long (at most 20 seconds) (#720).
+- Windows: **Read NVIDIA cards with nvidia-smi** (Settings › Pages, in the LibreHardwareMonitor section, on by
+  default). Turned off, `nvidia-smi` is never started, and LibreHardwareMonitor or Windows' GPU counters supply the GPU
+  readings: on some drivers its queries make the screens go black for a moment (#716).
+- AI quotas: the Clock's status line, AI quotas and CodexBar widgets follow **Tracked AI services** (Settings ›
+  General) unless a widget has its own Providers list, and the Quota ring's picker leaves out the services switched
+  off there (a ring keeps the provider it already shows). A widget saved with its own list keeps it. A config from
+  before Grok support may still hold the old default without Grok: tick Grok there to see it on the Home clock again
+  (#351, #725, [abdulah-x](https://github.com/abdulah-x)).
+- Quota ring: the reset shows as a clock time in the phone's own time zone and language, then the time left
+  (`Sat 01:29 · in 4 h 3 min`) (#726, [jassu-Workspace](https://github.com/jassu-Workspace)).
+- Forecast: in the tall layout the day, icon, temperature and rain line up in columns from row to row; a rain chance
+  or a longer day name no longer moves the others sideways (#737, [Captain-Sangam](https://github.com/Captain-Sangam)).
+- Windows: an AMD card's temperature limit no longer reads 11 °C, which turned the GPU details bar red at any
+  temperature. The Adrenalin driver reports the limit in whole degrees, not in tenths as Windows documents; the agent
+  now takes whichever reading is a plausible limit (50 to 150 °C) and leaves out anything else (#736,
+  [Braveras](https://github.com/Braveras)).
+- Windows: the default Spotify shortcut opens `spotify:`, so it starts the desktop Spotify as well as the Microsoft
+  Store one; it named the Store app only and failed with "cannot find the file specified" otherwise. Existing
+  shortcuts keep what they have: change the command to `spotify:` in Settings › Shortcuts to get the same (#736,
+  [Braveras](https://github.com/Braveras)).
+- Phone mic: the message after turning it on says the phone can be connected through adb over USB or Android's
+  wireless debugging, not only plugged in (#736).
+- Gauge: the ring is redrawn only when its value changes, not on every state frame, which saves work on slow phones
+  (#736).
+- Pomodoro: widgets with the same sequence share one timer, so starting, pausing, restarting or skipping on one page
+  does the same on the others; a widget with another sequence keeps its own. Focus history shows today's running or
+  paused focus step as it goes, and the minutes drop out again when that step is restarted or skipped (#741).
+- Spectrum bars: **Album colours** follow the cover of the song that is playing, the colour the background tint takes,
+  dark at the bottom and light at the top, and change with the next song. With the background tint off (Settings ›
+  Display) they stay the panel's default teal (#745).
+- Synced lyrics: a tap on a line (or Enter on it) moves the song to that line, when the computer's player lets
+  PhoneBox move its position (the same players whose media bar can be dragged). The widget's timing offset is taken
+  into account, and a paused song stays paused (#744).
+- Android: over Wi-Fi with a phone that was once connected by USB, taps no longer reach the computer seconds late, and
+  the live stream no longer takes 8 s to come back every minute. With the cable out, the adb daemon on some phones
+  keeps accepting on the USB tunnel's port and then stays silent, and each request waited out its read timeout there
+  before trying Wi-Fi. A short TLS handshake now checks the tunnel first: a silent one is skipped for 15 s, a working
+  one is used without a check for 10 s after its last answer (#750, [HerrLichterloh](https://github.com/HerrLichterloh)).
+- macOS: Dictation and the Text action of shortcut keys type the text itself, whatever the keyboard layout. They used
+  System Events' `keystroke`, which looks each character up as a key of the current layout: on Brazilian ABNT2 every
+  accented vowel came out as `a` (`não, você` typed `nao, voca`). Text now goes as Quartz keyboard events from the
+  agent, so no `osascript` starts for it either (#706).
+- Synced lyrics: found more often when LRCLIB's exact lookup fails. A timeout, a lost connection or a server error
+  there (without a Retry-After) no longer ends the lookup with "error": the agent goes on to LRCLIB's search, and
+  no back-off starts. A 429 or any Retry-After still stops the lookup and keeps LRCLIB alone as before. Answers are
+  asked for compressed (gzip), so a search answer is about a tenth of the size, and a failed lookup is logged in
+  `agent.log` with its reason, without track names (#717, #719, [jassu-Workspace](https://github.com/jassu-Workspace)).
+- Appearance: a **Glass** preset (Settings › General › Appearance, or a page's or widget's appearance; opt-in):
+  translucent cards with a light rim, a top sheen and a soft shadow, 20px corners and 10px spacing, over a colourful
+  background drawn behind the pages that have glass widgets (or over your wallpaper). Shortcut keys, process rows and
+  AI quota cards get the glass; Note, Image and the Discord bar keep their own colours. Nothing behind the cards is
+  blurred, so it stays smooth on older phones. A Glass page under a Flat or Content only look keeps its rim and depth,
+  while a border or shadow set on the page or the widget itself still wins (#713,
+  [jassu-Workspace](https://github.com/jassu-Workspace)).
+- Webhooks: a value pushed every second (live FPS, for example) no longer makes the phone download every pushed value
+  each time. The agent sends the change itself as an event, and the phone fetches the whole list only when it missed
+  one; these events are the first ones dropped from the short event backlog, so notifications and page switches stay
+  in it. A pushed value can nest at most 32 levels of arrays and objects; a deeper one is refused with an error
+  (#686, [Seyamalam](https://github.com/Seyamalam)).
+- Upright pages fill the screen: a widget wider than the upright columns keeps its area, getting narrower and taller
+  (12 × 4 becomes 6 × 8 on a phone), so a page drawn for 12 × 6 no longer leaves the lower half of an upright screen
+  empty (#730, [WellyngtonSantos](https://github.com/WellyngtonSantos)).
+- Docs: running the agent in a container on a QNAP NAS (Container Station), for a panel that stays on without a
+  computer: a compose file, the settings through an SSH tunnel, Wi-Fi pairing and QuFirewall, and what mounting the
+  Docker socket means ([docs/QNAP.md](docs/QNAP.md)) (#718, [odin-21](https://github.com/odin-21)).
+- Checklist: two rows with the same text are ticked on their own; a list ticked before this update keeps meaning the
+  same rows. Changing the list's text during a day can move today's ticks to the rows now in those places (#765,
+  [ryoaonetsuki](https://github.com/ryoaonetsuki)).
+- Approvals: the card counts down the seconds left to answer, by the agent's clock, and locks its buttons when the
+  time is up; long detail ends with an ellipsis and can be expanded, and a high-risk prompt starts expanded. A
+  prompt the agent marks high-risk asks for a second tap on Allow and on Always allow (a guard against a mistap; a
+  second tap within 400 ms is ignored). The marking fails closed: only known read-only tools stay one tap (Claude
+  Code's Read, Glob, Grep, LS, WebFetch, WebSearch, TodoWrite, AskUserQuestion; OpenCode's read, glob, grep, webfetch, websearch,
+  skill, question), so a shell, an edit, PowerShell, OpenCode's `execute` and subagents, every MCP tool and any tool
+  added later ask twice. Prompts that used to allow on the first tap may now ask twice (#702,
+  [elong365](https://github.com/elong365)).
+- Durations of an hour or more show the hours (`1:30:00`, not `90:00`) on the Pomodoro and timer dials, the media
+  position, the meeting timer and OBS's recording and stream times (#763, [ryoaonetsuki](https://github.com/ryoaonetsuki)).
+- Home Assistant: a second tap on a tile while its toggle is still running is ignored, so a double tap no longer
+  switches a light on and straight back off; other tiles still react at once (#764,
+  [ryoaonetsuki](https://github.com/ryoaonetsuki)).
+- macOS: a discrete GPU (an AMD card in an Intel Mac, or an eGPU) shows its own memory, temperature and power, each
+  card with its own numbers; Apple silicon starts no extra `ioreg` for it (#724,
+  [haquanghuy2908](https://github.com/haquanghuy2908)).
+- iOS: the companion app runs on iOS 15, and the panel works in Safari 15 and in older Android WebViews that lack
+  newer CSS (keys keep their look, and media art no longer collapses) (#723,
+  [haquanghuy2908](https://github.com/haquanghuy2908)).
+- iOS: the companion app can pair with several computers and switch between them. When the one in use stops
+  answering for 30 seconds, the app follows whichever paired computer answers, and goes back to your pick as soon
+  as it answers again. Tokens stay in the Keychain (#727, [haquanghuy2908](https://github.com/haquanghuy2908)).
+- AI sessions: a WorkBuddy row shows **Finished**, **Stopped**, **Failed** or **Unknown** instead of a "busy" that
+  never ends. A feed whose heartbeat stopped for over 90 seconds while WorkBuddy still runs reads Unknown and gets a
+  STALE badge, judged on the computer's clock. The list's headline counts finished and unknown rows, a failed turn
+  shows an error toast, and an unknown one stays quiet. The session details show a WorkBuddy check: whether the hook
+  is installed, the approval switch and the heartbeat's age, which keeps counting while the details are open (#701,
+  [elong365](https://github.com/elong365)).
+- Linux: the Control Deck's **audio widgets work**: the application mixer, application volume, device volume,
+  channel balance, microphone, push-to-talk, emergency mute, audio profiles and output/input selection. The agent
+  reads every output, microphone and application stream through `pactl` (PulseAudio, or PipeWire through
+  pipewire-pulse) instead of offering only the system output, and works with pactl versions before 15 too. It reads
+  pactl's plain-text listing, as its JSON output turns any name with a non-ASCII character into "(null)", and shares
+  one listing for 300 ms, so an emergency mute or a profile restore starts one pactl per change. Monitor sources and
+  streams a module made (the loopbacks of a virtual mixer) are left out; virtual sinks are listed as outputs, so the
+  channels of a virtual mixer get their own faders. Until pactl reaches a sound server (PipeWire without
+  pipewire-pulse) the system output's volume stays; once it has, a server that stops answering shows the widgets as
+  unavailable. Without `pactl` (package `pulseaudio-utils` on Debian, Ubuntu and Fedora, `libpulse` on Arch) and on
+  macOS the widgets still say they need Windows (#613, #762, [mikicolmena](https://github.com/mikicolmena)).
+- Pages: a layout of their own for an upright screen. The layout editor (Settings › Pages) has **Landscape** and
+  **Upright**. Upright, it shows the page as the panel packs it held upright, with the same columns (6 on a phone,
+  12 on a tablet with More rows on a tablet), wide widgets keeping their area and as many rows as that takes; widgets
+  the screen leaves out are listed under the canvas. Moving or resizing a widget there gives the page its own upright
+  layout (6 × 12), which a phone or tablet held upright then uses as it is; a widget that does not fit on it is
+  listed as left off and can be put back, and **Back to automatic** drops the layout. A click that only selects a
+  widget changes nothing. Replacing a page's widgets from a template or clearing it drops its upright layout, and a
+  page whose widgets have no upright place is packed automatically. Pages without one look as before. Without More
+  rows on a tablet, the editor's screen buttons read **Landscape** and **Upright** (#755, #758,
+- The Steam library widget is now the Game library. Shortcuts ticked in its new **Other games** option show as games,
+  and on Windows it also finds the games installed outside Steam: the Epic Games Launcher's, the EA app's, GOG Galaxy's,
+  Ubisoft Connect's and the Rockstar Games Launcher's, and game folders on the drives. Starting those from the phone is
+  an option of its own, **Let the phone start the games found outside Steam**, off by default (#756, #759,
+  [WellyngtonSantos](https://github.com/WellyngtonSantos)).
+- Game library: the new **Covers from the Steam store** option (off by default) looks up the games found outside Steam
+  by name in the Steam store and shows their portrait art instead of the program's icon. Only the names are sent; after
+  a failure the store is left alone for a while, and covers of games no longer found are deleted (#757, #760,
+  [WellyngtonSantos](https://github.com/WellyngtonSantos)).
+- llama-swap: a widget for the local [llama-swap](https://github.com/mostlygeek/llama-swap) router — which models are
+  currently loaded, the requests in flight (at most three rows, more as `+N`) with how long each has been running,
+  requests and tokens today, the newest finished request's speed and the time of the last request. Off by default;
+  point **Settings › General › llama-swap stats** at the server (e.g. `http://127.0.0.1:8080`) to switch it on. Only
+  the counters, the version, the loaded model names, and the id, model and elapsed time of each in-flight request are
+  sent to the phone — no prompts, requests, responses, request paths or response sizes (#768,
+  [0xTankBuilds](https://github.com/0xTankBuilds)).
+- Linux: the Control Deck's **Application routing** control works with `pactl` (PulseAudio, or PipeWire through
+  pipewire-pulse), with nothing else to install: a tap moves the application's playing streams to the chosen output
+  (`pactl move-sink-input`); its next streams use that output too when the sound server restores stream targets, as
+  WirePlumber and PulseAudio do by default. The application is matched by its name or process name, ignoring case and a
+  `.exe` suffix, so a control set up on Windows works too. An application that plays nothing reports "Not playing".
+  Windows still uses SoundVolumeView (#782, [mikicolmena](https://github.com/mikicolmena)).
+- Memory & disks: the agent reports up to 26 disks (every fixed volume over 2 GB), not only the first six: with a seventh
+  drive (a USB disk, for example) the last one no longer disappears from the widget and from `pc.disks`, and a volume
+  that goes away while it is read no longer stops the sampling (#785, [ssavickiy](https://github.com/ssavickiy)).
+- **MQTT, second step: subscriptions** (Settings › General › MQTT › Subscriptions, #732, #781,
+  [t7spotter](https://github.com/t7spotter)): each row puts the messages of a topic (`+` and `#` allowed) into one
+  pushed value under a key you choose, with an optional JSON field and unit. A **Pushed value** widget shows it and the
+  rules can use it, as with a webhook's value; nothing else of MQTT reaches the phone, and no topic does. A wildcard
+  never makes keys (every matching message updates the row's one key), there are at most 32 rows, and a key is updated
+  at most once a second with the newest value, so a busy topic cannot fill the push store or flood the phone. The
+  password and the topics stay on the computer (never in the log or the status); **Test** subscribes to nothing. The
+  settings text says the agent subscribes and still publishes nothing itself, in all 24 languages. Documented in
+  `docs/MQTT.md`. With Clean session off, a row removed from the settings is unsubscribed on the next connection to
+  the same broker session; another broker or account never hears the old topics.
+- macOS: Apple Music shows in Now Playing again without `nowplaying-cli`: the AppleScript reading ended in an empty
+  artwork field, and trimming its tab away dropped the whole line (#787, [mathan-u](https://github.com/mathan-u)).
+- Synced lyrics: Apple Music for Windows reports "Artist — Album" as the artist with no album; the two are split, so
+  LRCLIB is asked for the artist and the album (#790, [Emanuele9017](https://github.com/Emanuele9017)).
+- Linux: soundboard sounds and radio stations play on the **output chosen in the control**, as on Windows, when `pactl`
+  lists it: `ffplay` and VLC through `PULSE_SINK` (VLC also with `--aout=pulse`), mpv through `--audio-device=pulse/…`.
+  An output that is not there right now plays on the default output, as before (#796, [mikicolmena](https://github.com/mikicolmena)).
+- Linux: the mixer names a stream after its program when the stream carries the name of an audio library instead.
+  Discord's voice showed as "WEBRTC VoiceEngine" and now shows as Discord; an Electron app that reports "Chromium",
+  and a program playing through the ALSA plug-in ("ALSA plug-in [program]"), get their program's name too (#798,
+  [mikicolmena](https://github.com/mikicolmena)).
+- **MQTT, third step: the MQTT widget** (Web & data, #732, [t7spotter](https://github.com/t7spotter)): the
+  connection's state with a coloured dot (or what went wrong, in the settings page's words), how long ago the last
+  message arrived, and the values of the keys you list (usually your subscriptions' keys) with their unit and age. It is
+  read-only: the values come from the pushed values, like a Pushed value widget's, and the state from
+  `GET /api/mqtt/status`, which is now on the Wi-Fi allow-list for the phone's key only (still only the state, the time of
+  the last message and a kind of error). Strings in all 24 languages; documented in `docs/MQTT.md`.
+- **Corsair batteries** (Windows, off by default: Settings › General › Device batteries): wireless Corsair headsets,
+  mice and keyboards from a known list show in the Device batteries widget with their level and charging state, through
+  their receiver or on their cable, without iCUE (which can keep running). Only read requests are sent, only to devices
+  the receiver reports connected on two reads in a row, and a device behind a receiver that stops answering is not
+  asked again until it reconnects (#773, #783, [lemarkis](https://github.com/lemarkis)).
+- Control Deck: the **level meters read in dB** (−60 dBFS empty, 0 dBFS full), as mixers and the computer's own meters
+  do: ordinary music around −20 dBFS fills two thirds of the bar instead of a tenth. The bar is clipped instead of
+  stretched, so its colours stay at fixed marks: green up to −12 dB, yellow up to −3 dB, red above (#793, step 1). The
+  Linux notes in CONTROL-DECK.md name KORVEX Audio Console as an example of a virtual mixer whose channels the deck shows
+  as faders (#799, [mikicolmena](https://github.com/mikicolmena)).
+- Docs: on KDE Plasma (Wayland), shortcuts that press keys or type need `ydotool`, as on GNOME. SETUP.md said `wtype`
+  works on KDE, but KWin doesn't offer ordinary programs the virtual keyboard protocol `wtype` needs (#808, [mikicolmena](https://github.com/mikicolmena)).
+- Linux: the iPhone USB relay waits quietly while usbmuxd is not running. Its twelve pipes dialled usbmuxd's socket
+  every four seconds even when it did not exist (Linux starts usbmuxd only while an Apple device is plugged in), about
+  16 exceptions a second for nothing; they now check for the socket first. macOS, where usbmuxd always runs, and
+  Windows are unchanged (#807, [mikicolmena](https://github.com/mikicolmena)).
+- The microphone and camera are only checked while something uses them: an **On air** widget on an enabled page that
+  lights up for them, or a rule on mic-in-use or camera-in-use. Before, the agent probed every two seconds regardless.
+  On Linux that probe listed the open files of every process (thousands of them) and threw an exception for each
+  process of another user (hundreds every two seconds); those processes are now skipped with `access(2)` (#806, [mikicolmena](https://github.com/mikicolmena)).
+- Linux: the built-in **Screen off** key works on Wayland. It ran `xset dpms force off`, which does nothing under
+  XWayland (no DPMS extension) and still reported success. KDE Plasma on Wayland now uses `kscreen-doctor -platform wayland --dpms off`,
+  GNOME on Wayland Mutter's PowerSaveMode over D-Bus (`busctl`), and X11 keeps `xset`; the screens come back at the next
+  input. On another Wayland desktop, or when the command fails, the key reports an error instead of success (#804, [mikicolmena](https://github.com/mikicolmena)).
+- The agent says why it cannot start when its port is taken by another program (named, on Windows) or reserved by
+  Windows, in a message box on Windows and on stderr and as a notification on Linux and macOS, instead of stopping
+  with the reason buried in the log. Under systemd or launchd it waits for the port and then starts, rather than
+  exiting into a restart loop (#710, #805, [sszxt](https://github.com/sszxt)).
+- **Update now** says why the phone app was not updated when adb sees no phone (none plugged in, USB debugging off or
+  the computer not allowed), and Settings shows that reason once the update run is over, instead of nothing
+  (#817, [gitnasr](https://github.com/gitnasr)).
+- **Power plans** marks the plan chosen on the phone as active at once, instead of keeping the old one marked for up to
+  a minute until the agent read the plans again (#821, [hberkata](https://github.com/hberkata)).
+- **MQTT, fourth step: actions** (Settings › General › MQTT › Actions and the MQTT widget, #732,
+  [t7spotter](https://github.com/t7spotter)): buttons, toggles and sliders that publish what you define on the computer
+  (topic, message, QoS, retain). The phone sends only an action's ID, and a slider its number, which the agent checks,
+  clamps into the range and puts in place of `{value}`; the agent runs an action only for the asking MQTT widget, on a
+  page that phone shows, when it lists the action and has its new **Allow MQTT actions from the phone** option on, which
+  is off by default. **Ask first** is on for new actions (a
+  second tap on the phone), **retain** is off with a warning, a toggle sends nothing while its state is not known, and at
+  most 4 messages a second go out for one action. The topics and messages never reach the phone, the log or the status.
+  The settings page marks a row it cannot save. Strings in all 24 languages; documented in `docs/MQTT.md`.
+- **GitHub**: tapping a pull request in the widget opens it on the phone, in the GitHub app or the browser. The app
+  builds the github.com address itself from the repository and number, after checking both (#823, #825,
+  [jonathandbdb](https://github.com/jonathandbdb)).
+- Linux: the Control Deck's **Display brightness** works on KDE Plasma (6.2 or later). It lists the displays Plasma's own
+  brightness slider has (a laptop panel, and external monitors through DDC/CI or KWin's dimming) and sets them through
+  PowerDevil's `org.kde.ScreenBrightness` with `busctl`, without Plasma's on-screen indicator. Other desktops still
+  list no displays (#834, [mikicolmena](https://github.com/mikicolmena)).
+- The panel's text and icons scale with their widget on iOS 15 and on Android WebViews older than Chromium 105, which
+  lack container query units; current engines skip the fill-in (#832, [Dhananjay625](https://github.com/Dhananjay625)).
+- **Claude Code: reply from the phone when a turn ends** (Settings › General, off by default): a card with a text field
+  shows on the phone when Claude Code finishes a turn, and what you send becomes its next instruction, run under the
+  session's own permission mode; **Done**, no phone or the time limit ends the turn as usual. Claude's last reply is
+  on the card only with **Show the conversation on the phone**; the reply is never logged. Install the hook again
+  to add it (#824, #830, [jonathandbdb](https://github.com/jonathandbdb)).
+- Linux: the Discord widgets find a **Flatpak or Snap Discord** (Stable, Canary, PTB, and Vesktop's Flatpak), whose socket is
+  in the sandbox's runtime folder (`$XDG_RUNTIME_DIR/app/com.discordapp.Discord`, `snap.discord`) rather than in
+  `$XDG_RUNTIME_DIR` itself; before, they said Discord was not running. Sandbox folders are looked for only under
+  `$XDG_RUNTIME_DIR`, which only you can write; without it (macOS) the one folder as before, and there only a socket
+  your own account made is used, since anyone can create one in `/tmp` (#828, [mikicolmena](https://github.com/mikicolmena)).
+- Linux: processes are named after their own launcher, not after a wrapper's. A `sh` process showed as the first
+  launcher that starts through `sh -c` ("SlickSDDM Customize" on one KDE desktop), every `flatpak` process as the first
+  Flatpak app, and Snap's `env VAR=… /snap/bin/app` launchers named `env`. Flatpak apps are now named from their
+  `--command=`, the user's own launchers (`~/.local/share/applications`, the user's Flatpak installs, `$XDG_DATA_DIRS`)
+  are read and win over the system's, a launcher's actions and hidden (deleted) launchers are skipped, and a program
+  name longer than the 15 characters Linux keeps is found (#826, [mikicolmena](https://github.com/mikicolmena)).
+- Linux: app icons come from the icon theme you use and from SVG icons. Most KDE and GNOME apps (Konsole, Dolphin, System
+  Settings, Files…) ship only an SVG, so their shortcuts and processes had no icon; the agent now draws it at 64 px with
+  `rsvg-convert` (package `librsvg2-bin`) or ImageMagick when either is installed. It looks in KDE's chosen theme
+  (`kdeglobals`), Breeze, Yaru, Adwaita and hicolor, in the user's icons, `$XDG_DATA_DIRS` and the Flatpak exports, and
+  prefers a 64 px PNG over 32 px. An SVG that can't be drawn falls through to the next icon found, such as one in
+  `/usr/share/pixmaps`, and `setup.sh` offers `rsvg-convert` with its other optional helpers (#827, [mikicolmena](https://github.com/mikicolmena)).
+- Linux: **"An app is in front" rules work on KDE Plasma under Wayland.** xdotool can't see Wayland windows, so the rule
+  never fired there. While an enabled rule asks, a small KWin script (loaded with `busctl`, under a fixed name) reports
+  the active window's app id (`resourceClass`, never its title) as a D-Bus call that `dbus-monitor` watches for, matched
+  to KWin as the sender and to PhoneBox's own interface. It is unloaded ten seconds after the last ask and when the
+  agent stops; nothing new is installed. Other Wayland desktops still have no way to tell (#835, [mikicolmena](https://github.com/mikicolmena)).
+- Linux: the Game library's **games found outside Steam** come from Heroic Games Launcher (Epic through Legendary, and
+  GOG; the AppImage's and the Flatpak's records) and Lutris (`lutris --list-games --installed --json`, with a time
+  limit, only when the list is read again). Only the launchers' own records are read; no drive is looked through. With
+  both *Let the phone start games* and *Let the phone start the games found outside Steam* on (both off by default), a
+  game starts only through its launcher's address (`heroic://launch?appName=…&runner=…`, `lutris:rungameid/<id>`),
+  handed as one argument to the copy of the launcher that listed it (a Flatpak through `flatpak run`, the native
+  Lutris itself, the native Heroic through `xdg-open`), after checking its id against the list found and that its
+  folder is still there (#836, [mikicolmena](https://github.com/mikicolmena)).
+- Settings: the hint under a Linux key shortcut says that **KDE Plasma**, like GNOME, needs `ydotool` under Wayland
+  (KWin offers no virtual keyboard to other programs, so `wtype` fails there), in all 24 languages, as SETUP.md already
+  does (#837, [mikicolmena](https://github.com/mikicolmena)).
+- Linux: an agent started at login **before the desktop session** now finds it. The systemd user service is wanted by
+  `default.target`, which is reached before KDE Plasma or GNOME start their compositor and import `WAYLAND_DISPLAY`,
+  `DISPLAY` and the rest into the user manager, so after a reboot the agent took Wayland for X11 (keys through
+  xdotool, the screen off through xset) until it was restarted. For the first three minutes it now takes the session's
+  variables it lacks from `systemctl --user show-environment`, for itself and the programs it starts (#838, [mikicolmena](https://github.com/mikicolmena)).
+- **Antigravity** quotas: when the `agy` command gives no quota (most often because it is not signed in), it is run
+  again only after 30 minutes instead of on every refresh, so it no longer opens Antigravity's sign-in every
+  30 seconds (#861). The app's own server is still read on every refresh.
+- Panel: the **Now Playing** card keeps its **volume slider** on a small phone. On a 5" 720x1280 phone in landscape the
+  card's own default inner padding left it just under the 250px below which the volume row was hidden, while a smaller
+  "Widget inner padding" kept it. A narrow card now drops the volume number first and hides the row only when the
+  slider would be narrower than 32px (#858).
+- Linux: the Control Deck's **level meters** can move, with **Show sound levels on Linux** (Control Deck settings, off
+  by default, since KDE Plasma's tray shows the captures as microphone use). While an enabled page holds a widget that draws meters and the
+  phone's deck widgets ask for levels, the agent reads the level of each output and playing application stream with
+  `parec` (same package as `pactl`; 8 kHz, only the loudest sample of the last second is kept), and stops about ten
+  seconds after the phone stops asking. Microphones are never read, also not when an output or application goes away
+  mid-capture: meters need PipeWire, and under PulseAudio itself the levels stay at 0. KDE Plasma's tray lists the meters as using the microphone while they run. The guide no longer says the
+  audio device list, microphone and per-application volume work only on Windows (#792, [mikicolmena](https://github.com/mikicolmena)).
+- Linux: the disk widgets list a second disk mounted under `/run/media/<user>`, where udisks mounts it on Fedora,
+  Arch, openSUSE and Bazzite (Ubuntu's `/media` was already listed), and the atomic distributions' `/var/home` and
+  `/var/mnt` (Fedora Silverblue and Kinoite, Bazzite) (#840, [mikicolmena](https://github.com/mikicolmena)).
+- Linux: the **Trackpad works under Wayland** (KDE Plasma, GNOME). It drove the pointer with xdotool only, which
+  reaches only XWayland windows there, so moves, clicks, drags and scrolls did nothing in native windows. Under
+  Wayland it now uses ydotool 1.x (relative moves, button codes, the wheel by notches), and says when only ydotool 0.1.x
+  is installed, which can't drag or scroll, or when nothing that can is. X11 keeps xdotool (#842, [mikicolmena](https://github.com/mikicolmena)).
+- Control Deck: the **level meters move smoothly**. Between the state requests (about once a second) the phone asks
+  `GET /api/controls/levels` about ten times a second: only the ids and peaks the state already sends, allowed over
+  Wi-Fi like the state, served to every phone from one reading kept for 100 ms. It asks only while a widget with
+  meters is on the page on screen and the app is in front, not on the night screen or while dimmed, and backs off up to
+  5 s after an error. On Linux the answer comes from the meters already running (the last 150 ms of each), so asking
+  starts no `pactl` or `parec` (#846, [mikicolmena](https://github.com/mikicolmena)).
+- Control Deck: a **vertical level meter with peak hold**, as the widget option *Level meter* (application mixer,
+  application volume, device volume, channel balance, audio levels): a column at the channel's side that fills upwards
+  on the same dB scale, with a mark that holds the loudest level for 1.5 s and then falls. The bar stays the default.
+  The option is in all 24 languages (#847, [mikicolmena](https://github.com/mikicolmena)).
+- Translations: "Fader layout" read as "father's layout" in Italian, Traditional Chinese and Hindi, and as "emitter
+  layout" in Simplified Chinese; it was left in English in French, Portuguese, Polish and Czech. The pinned application
+  fader's description said "install a sound app" in Arabic, "switch" in Ukrainian and "fade" in Japanese. All fixed (#848, [mikicolmena](https://github.com/mikicolmena)).
+- **AOD** in the page overview: the night screen at once, with the clock, the date and, when a forecast is available, one line of weather, kept
+  until you turn it off; a tap shows **Exit AOD** for a few seconds instead of bringing the page back, alerts still
+  light the screen, and it is kept across a reload (#859, #867, [gitnasr](https://github.com/gitnasr)).
+- **Antigravity**: unticking it among the quota providers (or showing no Antigravity quota) stops reading it from
+  the next refresh, and an `agy` that is not signed in no longer opens a browser sign-in: its prompt is caught, the run ends at
+  once and the card says "Not signed in to Antigravity CLI" (#861, #868, [OnurrUgur](https://github.com/OnurrUgur)).
+- **Phone app**: the phone finds the computer again on another Wi-Fi network, where it usually has another address.
+  The page overview has a **Wi-Fi** button: type the computer's address there (IPv4 addresses or host names), or press
+  **Search this Wi-Fi**, which looks through the phone's own private subnet (never more than the /24 around the
+  phone's address) for the paired computer's certificate. The search makes only a TLS handshake: the token goes only
+  to an address that shows the pinned certificate, typed ones included. **Search automatically when the computer does
+  not answer** (off by default, since probing every address can trip alarms on office and school networks) searches by
+  itself while the panel is on screen, at most every 45 seconds and, after repeated misses, up to 10 minutes apart.
+  **Wake the PC** sends only on a network of a paired or found address, never of a typed one
+  (#851, [upi20](https://github.com/upi20)).
+- Linux: the **All apps** widget works. It lists the applications the desktop's own menu shows (the launchers in
+  `~/.local/share/applications`, `$XDG_DATA_DIRS`, Flatpak and Snap; not NoDisplay or Hidden ones, and only the ones
+  shown on this desktop), named in the session's language, with their icons from the icon theme. A tap opens the
+  launcher with `gio launch` (KDE's `kioclient exec` without gio): the phone sends only the app's id, the agent opens
+  the launcher file of its own scan, and opening still needs an All apps widget on a page. SVG icons keep their
+  proportions, and `setup.sh` offers `rsvg-convert` whenever it is missing, since ImageMagick's policy may refuse SVG
+  (#841, [mikicolmena](https://github.com/mikicolmena)).
+
+## 0.9.32 — 2026-11-27
+
+- Pi agent sessions in the AI sessions widget: model, thinking level, last tool, token counters, the current context
+  size and the context window (when Pi's cached model store knows it), and whether a turn is running: a failed reply
+  finishes at once, its automatic retry puts the row back to working, and a turn that has written nothing for half an
+  hour settles as idle instead of hanging on. Off by default
+  (**Settings › General › Pi sessions**), and session titles reach the phone only with their own switch on. The agent
+  reads the local session files for their metadata only; prompts, replies and tool arguments are never kept or sent
+  (#675, [0xTankBuilds](https://github.com/0xTankBuilds)).
+- **Romanian** (Română) joins the interface languages: the panel, the settings page, the widget and template catalog,
+  the Windows tray, the Android pairing and phone-bridge dialogs, and a Romanian README. Pick it in Settings › General ›
+  Language, or it follows a phone set to Romanian (#671, [GabrielUlici](https://github.com/GabrielUlici)).
+- Stocks: A-share names such as 上证指数 show in full instead of two characters and an ellipsis; the name column fits
+  the longest name in the list, and exchange and crypto rows keep their layout (#674,
+  [elong365](https://github.com/elong365)).
+- Stocks: US and Hong Kong stocks show their English names (`Amazon.Com, Inc.`, `TENCENT`) when the panel language
+  is not Chinese and the quote feed has one; a Chinese panel keeps the Chinese names (#678, #679,
+  [Seyamalam](https://github.com/Seyamalam)).
+- Steam library: a cover cache folder (`appcache/librarycache`) that is itself a symbolic link or junction is refused,
+  like the folders below it, so covers are never served from outside Steam's cache (#684,
+  [Seyamalam](https://github.com/Seyamalam)).
+- Custom HTML: **Web page address** shows a web page instead of your own HTML, such as a Home Assistant dashboard,
+  Grafana or a camera on the home network (Android 7 or later). Plain http addresses work too (the panel is now served
+  over http inside the app, so the page and its pictures are not blocked as mixed content). The page runs in its own
+  origin and keeps its sign-in, cannot reach the panel or navigate it away, and is not clipped to the card's rounded
+  corners, because Android WebView then drops the rounded corners the page draws itself. Inside the http panel an https
+  page is not a secure context, so the few pages that need `crypto.subtle` or a service worker do not work there (#619,
+  [dancho12](https://github.com/dancho12)).
+- Trackpad: a two-finger scroll no longer nudges the cursor when the fingers land or lift a moment apart, and a tap
+  no longer moves it by a few pixels. **Inertial scrolling** (on by default, in the widget's Scrolling settings) lets a
+  two-finger flick coast on and slow down (#676, [Prajjwal2404](https://github.com/Prajjwal2404)).
+- Night screen: touching or dragging keeps it from turning on under your finger. Every touch restarts the 30-second
+  dark-room countdown and wake hold, so a scheduled night, a dark room or a rule's night action waits until 30 seconds
+  after you let go; the Stay and Go now buttons of a page switch do not count (#670,
+  [Prajjwal2404](https://github.com/Prajjwal2404)).
+- **Home Assistant dashboard**: a Home Assistant dashboard as it is, with its own cards (Android 7 or later). The phone
+  opens it from the server in Settings › General (or an address of its own) and signs in to Home Assistant itself, once,
+  as a Home Assistant user; the token stays on the computer and only lists the dashboards and views to pick from in the
+  widget's settings, with what Home Assistant needs. The widget hides Home Assistant's header and sidebar with
+  kiosk-mode. While the server does not answer, the widget says so and tries again. See
+  [docs/HOME-ASSISTANT.md](docs/HOME-ASSISTANT.md) (#620, [dancho12](https://github.com/dancho12)).
+- Android: the notice for a WebView too old to run the panel names the version in use, such as `(version 37)`. On
+  Android 5 and 6 a phone maker's own WebView can stay in use although Google's is installed from Google Play, and the
+  version shows which one the panel got (#689).
+- macOS: when the sound goes to an output macOS cannot control in software (a monitor or soundbar over HDMI), the
+  agent reads its volume every 10 seconds instead of every second. Each reading starts `osascript`, and at one a
+  second WindowServer ran out of resources after a few days and logged the user out (#693,
+  [AlphaRishi1229](https://github.com/AlphaRishi1229)).
+- macOS: an output whose volume `osascript` can never read (HDMI) is tried less and less often, up to every 5 minutes,
+  and read again at once when another output is chosen (#695, #697, [AlphaRishi1229](https://github.com/AlphaRishi1229)).
+- macOS: Now playing asks Spotify or Music through `osascript` only while one of them runs, checked in-process, so an
+  idle Mac no longer starts that helper every few seconds (#695, #699, [AlphaRishi1229](https://github.com/AlphaRishi1229)).
+- Custom HTML: a page can send a number with a run, `phonebox.run('seek', 37)`, and a script can call
+  `POST /api/run/seek?value=37`, so a seek bar or a slider needs one shortcut instead of one per position. A shortcut
+  takes a number only when its settings give it a range (*Takes a number from a Custom HTML page or a script*); the
+  agent checks the number and writes it itself. A program starts without the shell with the number as its own argument
+  (in place of `{value}`, or at the end), an address takes it in place of `{value}` in the address, and at most 4
+  numbers a second reach one shortcut (#677, #687, [mayankbohradev](https://github.com/mayankbohradev)).
+- Windows: the live Codex quota finds the Codex desktop app's CLI even when a `codex.cmd` of your own (a wrapper that
+  forwards to it) is on `PATH`. Only npm's `codex.cmd` is used now; another one used to stop the search with "Could not
+  locate the npm Codex binary" (#709, [harafuhub](https://github.com/harafuhub)).
+
+## 0.9.31 — 2026-11-27
+
+- Pages: a dimmed **photo background** per page, from the Photo frame's source (a folder or an Immich album). A new
+  picture fades in every minute, only on the page being shown; the dim level is set in the page editor, and the folder
+  path and the Immich key never reach the phone (#288, #611, [Nero-Dark](https://github.com/Nero-Dark)).
+- Now playing and Synced lyrics: the time follows the player's playback speed (0.5x, 1.5x, 2x…) instead of drifting
+  between updates; Windows and macOS report the speed, and Linux keeps 1x (#617, #621,
+  [brixtonpham](https://github.com/brixtonpham)).
+- Shortcuts: an on / off key's **State from a pushed value** can be `key=value`, such as `layout=RU`, to be on while
+  that key holds that value, so one pushed value can light one of several keys; macro conditions take the same form,
+  `if:push:layout=RU` (#622, #623).
+- Wi-Fi: a port the agent cannot open (one Windows reserves, or one another program holds) no longer stops the whole
+  agent. Wi-Fi stays off, and Settings › Wi-Fi and `agent.log` say why (#614, #624).
+- iPhone over USB: with Wi-Fi off in Settings, or its port not opened at startup, the USB bridge no longer connects
+  the iPhone to the Wi-Fi port (#665, [trungduc22](https://github.com/trungduc22)).
+- Control Deck on Linux and macOS: the application mixer, microphone, balance, push-to-talk and device switching say
+  they are only on Windows for now, instead of showing an empty list (#613, #625).
+- A **Focus history** widget: the Pomodoro's finished focus minutes for each of the last seven days as a small line
+  chart, kept on the phone; tap a day (or pick it with the keyboard) to see its minutes (#350, #634,
+  [abdulah-x](https://github.com/abdulah-x)).
+- Control Deck: after **Emergency mute** or **Mics off, camera off**, an **Unmute microphones** button turns back on
+  the microphones that were on before, and only those; a microphone kept muted stays muted (#645).
+- Page swipes: the wrap from the last page to the first (and back) also works on WebViews that end a swipe at either
+  end with a cancel instead of a release, and the pager no longer stretches or glows at its ends (#651).
+- Older Android WebViews (Chromium 80 to 84): the panel starts again. Since 0.9.30 one line of the Discord widget
+  used syntax those versions can't read, so the panel stopped with "Unexpected token '='"; a new test checks the panel for
+  that syntax and a few other newer forms (#654).
+- Trackpad: a **Double-tap to drag** option, off by default: tap, then touch again and move to hold the left button
+  and drag, instead of holding a finger still; the long-press vibration of the WebView itself is gone from the panel
+  (#647, [Prajjwal2404](https://github.com/Prajjwal2404)).
+- Quotas: a card with two or three rings (Antigravity has three) keeps them the same size and on one line, and long
+  labels wrap inside their own column instead of running into the next (#650, [avery-404](https://github.com/avery-404)).
+- AI sessions: Antigravity sessions show their token counts again with current agy (1.5.x), which keeps the whole
+  conversation in `transcript.jsonl` and also writes it in chunks from the first turn; only a transcript that starts
+  later than its first chunk is still treated as incomplete (#658, reported by [ahmdngi](https://github.com/ahmdngi)).
+- Now playing (Android): the **music playing on the phone itself** can show in the Now playing widget, with play / pause, next,
+  previous and seeking, and a computer | phone switch when both play. Off by default: turn it on in the app's Phone
+  bridge screen; the phone's song never leaves the phone and never reaches Custom HTML widgets (#629,
+  [Vasilispapg](https://github.com/Vasilispapg)). A cover the phone cannot turn into a picture shows no cover instead
+  of a broken one (#664, reported by [trungduc22](https://github.com/trungduc22)).
+- Webhooks: `POST /api/goto/next` and `POST /api/goto/prev` turn the phone to the next or previous page, stopping at
+  the first and last (#616, #646, [Nero-Dark](https://github.com/Nero-Dark)).
+- Rules: two new conditions, **the CPU temperature** at or above a limit for 15 s (85 °C by default) and **the phone's
+  battery temperature** at or above a limit (40 °C by default, Android app only) (#641,
+  [YgorCollpy](https://github.com/YgorCollpy)).
+- Approvals: when a Claude Code permission prompt is answered on the computer, its card on the phone goes away once
+  the tool has run (or the turn ends). This needs three more Claude Code hooks: after updating, Settings shows **Install hook** again; press it once (#639,
+  [YgorCollpy](https://github.com/YgorCollpy)).
+- World clocks: the difference from the phone's time zone is exact, so Kathmandu shows `+5.75h` instead of `+5.8h`
+  one way and `−5.7h` the other (#630, [KPuneethHarshaNaik](https://github.com/KPuneethHarshaNaik)).
+- Windows: LibreHardwareMonitor's port can be set below the preview in Settings › Pages (8085 by default), for a PC
+  where another service already uses 8085 (#628, [DaliBerr](https://github.com/DaliBerr)).
+- README: the PhoneBox Keyboard Add-on joins the Community add-ons list: global Windows shortcuts for pages (#616,
+  #631, [Ultraalmir](https://github.com/Ultraalmir)).
+- README: the Games Tab add-on's row lists its Steam store lookup (#612, [lucasaz](https://github.com/lucasaz)).
+- Development: an `.editorconfig` with the style the code already follows, and the agent builds without warnings on
+  Windows (#615, [elong365](https://github.com/elong365)).
+
+## 0.9.30 — 2026-11-25
+
+- Windows 11 on ARM: native ARM64 agent ZIP and architecture-aware PowerShell setup (#602).
+
 **Widgets**
+- **Stocks**: a configurable stock watchlist and intraday charts widget (#595).
+- **East Money stock forum**: a stock forum widget (#594).
+- **Water intake**: a local water intake tracker widget with reminders (#592).
+- Charts: add a point only for a new sample from the PC (#564, [WellyngtonSantos](https://github.com/WellyngtonSantos)), keep chart lines visible with Windows hardware sensor setup help (#590), and show when a chart requests unknown metrics (#591).
+- Synced lyrics: drop bracketed extras and extra artists when searching LRCLIB (#569, [haop2922-ai](https://github.com/haop2922-ai)).
+- Device batteries: keep connected Windows Bluetooth audio batteries visible (#588) and fix battery recovery (#581).
 - Discord on Windows: **Choose on PC** (screen share) brings Discord's window to the front. Discord draws its picker
   inside its own window, so with Discord minimized, behind other windows or in the tray the button seemed to do
   nothing. With more than one Discord build running (stable, PTB, Canary), the one PhoneBox is connected to comes
@@ -51,6 +890,13 @@
   [avery02072003-cmyk](https://github.com/avery02072003-cmyk)).
 
 **Agent**
+- **Phone bridge** (macOS, off by default): enable two-way plain-text clipboard sharing over USB or paired
+  Wi-Fi in **Settings › Phone bridge** (#528). The Mac can receive phone notifications and optionally copy
+  one-time login codes (#530). Its native notifier shows the PhoneBox icon, can attach a phone app icon when
+  supplied, and falls back to `osascript` (#534, [Vasilispapg](https://github.com/Vasilispapg)).
+- **WorkBuddy** (off by default): opt-in WorkBuddy AI sessions and phone permission approvals (#596).
+- **Claude Code extra accounts**: support multiple Claude Code accounts with a `claude@<label>` quota card each, sessions from each account, and per-account hook installation listed before writing (#538, #567, #568, #570, [egin10](https://github.com/egin10)).
+- **Rules**: a new **Show the night screen** (`night`) rule action shows the night screen while a rule is active and returns when it ends (#330, #597, [Nero-Dark](https://github.com/Nero-Dark)).
 - Linux on GNOME Wayland (Ubuntu's default session): shortcuts that type text or press keys work with `ydotool`
   installed; GNOME takes neither `wtype` nor `xdotool`. A key press or typing that fails now says so instead of
   reporting success, and `xdotool` is used on Wayland only when neither of the others is installed, since there it
@@ -103,6 +949,10 @@
   [freefakesmile](https://github.com/freefakesmile)).
 
 **Panel**
+- Settings › Display › **Sound when a permission prompt appears**, off by default: plays two short beeps at the finish-sound volume when a new permission prompt arrives, staying quiet on the night screen (#497, #598, [sszxt](https://github.com/sszxt)).
+- Settings › Display › **Standby** (`display.standby = off | power | data`, off by default): opt-in power standby mode (#430).
+- Live previews in Settings now match the connected device's WebView dimensions (#582), and USB, quota, and timer settings are improved (#581).
+- Translations: translated UI text that was hard-coded in English (#571, [dancho12](https://github.com/dancho12)), rewrote machine-translated Russian strings (#572, [dancho12](https://github.com/dancho12)), and fixed pairing dialog expiry and spacing strings in 7 locales (#603, [nunesjr](https://github.com/nunesjr)).
 - Page bar: with many pages on a narrow phone, only the current page keeps its name, so the others are not cut to one
   letter. It happens only when a name would be cut, so tablets, monitors and the side bar keep every name (#553,
   [avery02072003-cmyk](https://github.com/avery02072003-cmyk)).
@@ -133,6 +983,7 @@
   a wallpaper is set (#468, #471, [lucaskaiut](https://github.com/lucaskaiut)).
 
 **Android app**
+- **Phone bridge** (off by default): clipboard sharing on the phone via **Send to Mac** in the text-selection menu and Share sheet (with preview confirmation), a Quick Settings tile, and a notification button (#529, [Vasilispapg](https://github.com/Vasilispapg)), plus opt-in phone notification forwarding to the Mac with per-app selection, Samsung ringing-call and contact-name support, app icons and an **All apps** switch, and a clearer Phone bridge screen with the app list inline (#531, #535, #536, #537, [Vasilispapg](https://github.com/Vasilispapg)).
 - Pairing without a cable: when the browser can't hand the pairing link to the app, the pairing page now says what to
   do (install the app first, or try the camera, Chrome or USB) instead of opening the download page as if pairing had
   worked (#175, #552, [haop2922-ai](https://github.com/haop2922-ai)).
@@ -140,7 +991,13 @@
   for every request. On Android 6 each one held system resources until the app was stopped, which may be behind the
   crashes after some idle time in #389 (#508, [wahackr](https://github.com/wahackr)).
 
+**iOS app**
+- Experimental SwiftUI companion that reuses the PhoneBox panel and pairs with the desktop agent over
+  Wi-Fi or Tailscale (#599, [Hal33mm5](https://github.com/Hal33mm5)), with an automatic `usbmuxd` USB bridge (#600, [Hal33mm5](https://github.com/Hal33mm5)) and real-device fixes keeping iOS app versions out of Android APK update prompts and moving the options button out of widget headers (#604, #605).
+
 **Setup**
+- Windows ARM64: native `win-arm64` agent builds, `setup.ps1` support, and self-update (#602, #606).
+- Standalone setup now honors the ignored-device list (#587).
 - Windows: each release also has an installer, `PhoneBox-<version>-win-x64-setup.exe`. It installs for the current
   user (no administrator) into the folder the agent updates itself in, with a Start Menu shortcut and an optional
   *Start PhoneBox with Windows*, and keeps the settings on uninstall. Like the agent for now, it is not code-signed,

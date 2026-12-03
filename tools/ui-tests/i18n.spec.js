@@ -55,9 +55,51 @@ test('a small agenda shows relative times in the panel language', async ({ page 
   await expect(sub).not.toHaveText(/Heute/);
 });
 
+test('Next up preserves braces in the event title and follows the translated placeholder order', async ({ page }) => {
+  await show(page, [{ id: 'nu', type: 'nextup', x: 0, y: 0, w: 6, h: 3, options: {} }], { language: 'tr' });
+  await expect(page.locator('.w-nextup')).toBeVisible();
+  const startTime = await page.evaluate(async () => {
+    const { D, emit, fmtHM } = await import('/panel/main.js');
+    const now = Date.now();
+    const nextStart = now + 60 * 60e3;
+    D.calendar = { updated: now, events: [
+      { title: 'Current event', start: now - 15 * 60e3, end: now + 15 * 60e3 },
+      { title: 'Review {time}', start: nextStart, end: nextStart + 30 * 60e3 },
+    ] };
+    emit('calendar');
+    return fmtHM(new Date(nextStart));
+  });
+  await expect(page.locator('.nu-meta')).toContainText(`ardından ${startTime} saatinde Review {time}`);
+});
+
 test('the breathe widget greets in the panel language before the first tap', async ({ page }) => {
   await show(page, [{ id: 'br', type: 'breathe', x: 0, y: 0, w: 4, h: 2, options: {} }]);
   await expect(page.locator('.br-w')).toHaveText('Tippen zum Starten');
+});
+
+test('Simplified Chinese GPU cards distinguish power draw, VRAM and shared memory', async ({ page }) => {
+  await show(page, [
+    { id: 'dedicated', type: 'gpu', x: 0, y: 0, w: 4, h: 3, options: { adapter: 0 } },
+    { id: 'integrated', type: 'gpu', x: 4, y: 0, w: 4, h: 3, options: { adapter: 1 } },
+  ], { language: 'zh' });
+
+  await expect(page.locator('html')).toHaveAttribute('lang', 'zh-Hans');
+  const dedicatedRows = page.locator('.gd-rows').nth(0).locator('.m-row');
+  await expect(dedicatedRows.locator('span:first-child')).toHaveText(['显存', '共享内存', '功耗', '温度']);
+  await expect(dedicatedRows.filter({ hasText: '功耗' })).toContainText(/\d+ \/ 320 W/);
+  const integratedRows = page.locator('.gd-rows').nth(1).locator('.m-row');
+  await expect(integratedRows.filter({ hasText: '功耗' })).toContainText(/占上限 \d+%/);
+  await expect(page.locator('.gd-chips').nth(0)).toContainText('驱动');
+});
+
+test('Simplified Chinese moon phases and dates render without an English fallback', async ({ page }) => {
+  await show(page, [{ id: 'moon', type: 'moon', x: 0, y: 0, w: 4, h: 3, options: {} }], { language: 'zh' });
+
+  const moon = page.locator('.w-moon');
+  await expect(moon.locator('.w-title')).toHaveText('月相');
+  await expect(moon.locator('.mo-name')).toHaveText(/^(新月|蛾眉月|上弦月|盈凸月|满月|亏凸月|下弦月|残月)$/);
+  await expect(moon.locator('.mo-ill')).toHaveText(/^照亮 \d+%$/);
+  await expect(moon.locator('.mo-next')).toHaveText(/^(今晚|明天|\d+ 天后)(新月|满月)$/);
 });
 
 // A copied English label can pass a key-coverage check, so check the translations and their placeholders too.
@@ -564,3 +606,68 @@ for (const language of ['ar', 'de']) {
     await expect(page.locator('.w-calendar .cal-h')).toHaveText(headings);
   });
 }
+
+// The llama-swap widget's on-screen literals live in the PANEL catalog (tp), not in STRINGS or CATALOG, so the
+// completeness checks above cannot see them: a key missing, a copied English, or a translation that drops a number
+// slot would reach the phone with no test failing. The widget uses exactly these seven keys, so hold them to
+// account in every non-English dictionary. ("Just now" and "5m ago" deliberately are not here: the widget uses
+// the shared ago() helper with its {dur} slot, like every other widget, and a suffix-only "ago" key is how the
+// German "5m vor" happened.) A typo or mojibake inside a real word is not machine-detectable; the failure modes
+// below are.
+test('every llama-swap panel string is translated, not copied English, and keeps its number slots', async ({ page }) => {
+  await page.goto('/panel/');
+  const problems = await page.evaluate(() => {
+    const I18n = window.PhoneBoxI18n;
+    const keys = [
+      'In flight', 'Today', 'Speed', 'Last request',
+      'Set the server address in Settings › General › llama-swap.',
+      'llama-swap is offline.',
+      '{a} in / {b} out',
+    ];
+    // a translation that happens to be byte-identical to English and is nevertheless the right word in that language
+    const SAME_IS_FINE = new Set(['nl:llama-swap is offline.']); // Dutch "is offline" == English "is offline"
+    return I18n.LANGUAGES.filter(({ code }) => code !== 'en').flatMap(({ code }) => {
+      const dict = I18n.PANEL[code] || {};
+      return keys.flatMap((k) => {
+        const v = dict[k];
+        const why = [];
+        if (typeof v !== 'string' || !v.trim()) why.push('missing');
+        else if (v === k && !SAME_IS_FINE.has(`${code}:${k}`)) why.push('copied english');
+        if (k === '{a} in / {b} out' && (typeof v !== 'string' || !v.includes('{a}') || !v.includes('{b}')))
+          why.push('lost a number slot');
+        return why.length ? [`${code}:${k} (${why.join(', ')})`] : [];
+      });
+    });
+  });
+  expect(problems, 'llama-swap panel strings not properly translated:\n' + problems.join('\n')).toEqual([]);
+});
+
+// The MQTT widget: its catalog text (widgets.json) and its panel literals (tp), in every non-English dictionary.
+test('every MQTT widget string is translated and not copied English', async ({ page }) => {
+  await page.goto('/panel/');
+  const problems = await page.evaluate(() => {
+    const I18n = window.PhoneBoxI18n;
+    const catalog = [
+      "The MQTT connection's state and the time of its last message, the values your subscriptions put into pushed values and, if you allow it, buttons, toggles and sliders for the actions set on the computer. The broker, the subscriptions and the actions are set in Settings › General › MQTT.",
+      'Keys of the pushed values to show, separated by commas (the keys of your MQTT subscriptions)',
+      'Actions to show, by their IDs, separated by commas (Settings › General › MQTT › Actions)',
+      'Allow MQTT actions from the phone',
+    ];
+    const panel = ['Last message', 'Turn on MQTT in Settings › General › MQTT.', 'Tap again to send', 'Send {value}', 'Could not send it',
+      // the agent's refusals by their code
+      'This widget may not send this action.', 'MQTT is not connected.', 'The state of this toggle is not known yet.', 'Too many taps. Try again in a moment.', 'The broker did not take the message.'];
+    return I18n.LANGUAGES.filter(({ code }) => code !== 'en').flatMap(({ code }) => {
+      const check = (dict, k) => {
+        const v = (dict || {})[k];
+        if (typeof v !== 'string' || !v.trim()) return [`${code}:${k} (missing)`];
+        if (v === k) return [`${code}:${k} (copied english)`];
+        if (k.includes('MQTT') && !v.includes('MQTT')) return [`${code}:${k} (lost the name MQTT)`];
+        if (k.includes('{value}') && !v.includes('{value}')) return [`${code}:${k} (lost the {value} slot)`];
+        return [];
+      };
+      return [...catalog.flatMap((k) => check(I18n.CATALOG[code], k)), ...panel.flatMap((k) => check(I18n.PANEL[code], k))];
+    });
+  });
+  expect(problems, 'MQTT widget strings not properly translated:\n' + problems.join('\n')).toEqual([]);
+});
+

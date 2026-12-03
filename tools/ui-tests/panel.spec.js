@@ -81,19 +81,28 @@ test('every widget in the catalogue builds and runs without errors', async ({ pa
   expect(errors).toEqual([]);
 });
 
-test('a chart whose metrics are all unknown falls back to cpu instead of failing', async ({ page }) => {
+test('charts explain unknown metrics and keep any known series', async ({ page }) => {
   const errors = watchErrors(page);
   await page.goto('/panel/');
   await page.evaluate(() => {
     const cfg = JSON.parse(localStorage.getItem('pb-demo-config') || 'null') || {};
     const pages = [{ id: 'p1', title: 'One', icon: '📊', enabled: true,
-      widgets: [{ id: 'c1', type: 'chart', x: 0, y: 0, w: 4, h: 3, options: { metrics: ['nosuchmetric'] } }] }];
+      widgets: [
+        { id: 'c1', type: 'chart', x: 0, y: 0, w: 4, h: 3, options: { metrics: ['nosuchmetric'] } },
+        { id: 'c2', type: 'chart', x: 4, y: 0, w: 4, h: 3, options: { metrics: ['gpupower', 'futuremetric'] } },
+        { id: 'c3', type: 'chart', x: 8, y: 0, w: 4, h: 3, options: { metrics: ['cpupower'] } },
+      ] }];
     localStorage.setItem('pb-demo-config', JSON.stringify({ ...cfg, pages, shortcuts: cfg.shortcuts || [] }));
   });
   await page.reload();
   const card = page.locator('.w-chart');
-  await expect(card.locator('canvas')).toBeVisible();
-  await expect(card.locator('.s-label')).toHaveText('Processor');
+  await expect(card.first().locator('canvas')).toBeVisible();
+  await expect(card.first().locator('.s-label')).toHaveText('Processor');
+  await expect(card.first().locator('.chart-missing')).toHaveText('Unknown metrics: nosuchmetric. Check for an app update.');
+  await expect(card.nth(1).locator('canvas')).toBeVisible();
+  await expect(card.nth(1).locator('.s-label')).toHaveText('GPU power');
+  await expect(card.nth(1).locator('.chart-missing')).toHaveText('Unknown metrics: futuremetric. Check for an app update.');
+  await expect(card.nth(2).locator('.chart-missing')).toHaveCount(0);
   expect(await page.locator('.w > .empty').count()).toBe(0);
   expect(errors).toEqual([]);
 });
@@ -246,6 +255,70 @@ test('a webhook switches pages after a countdown', async ({ page }) => {
   await expect(page.locator('#navCard')).not.toHaveClass(/on/);
 });
 
+test('next and prev from the computer step one page at a time, without a countdown (#616)', async ({ page }) => {
+  await page.addInitScript((config) => localStorage.setItem('pb-demo-config', config), JSON.stringify({
+    night: { enabled: false }, rules: [], shortcuts: [], display: { idleReturnSec: 0 },
+    pages: [
+      { id: 'home', title: 'Home', widgets: [{ id: 'n1', type: 'note', x: 0, y: 0, w: 12, h: 6, options: { text: 'Home' } }] },
+      { id: 'mid', title: 'Mid', widgets: [{ id: 'n2', type: 'note', x: 0, y: 0, w: 12, h: 6, options: { text: 'Mid' } }] },
+      { id: 'end', title: 'End', widgets: [{ id: 'n3', type: 'note', x: 0, y: 0, w: 12, h: 6, options: { text: 'End' } }] },
+    ],
+  }));
+  await page.goto('/panel/');
+  await expect(page.locator('.w').first()).toBeVisible();
+  const dot = () => activeDot(page);
+  // next: immediate, and no countdown card
+  await page.evaluate(() => window.PhoneBoxDemo.emit('goto', { step: 'next' }));
+  await expect.poll(dot, { timeout: 8000 }).toBe(1);
+  await expect(page.locator('#navCard')).not.toHaveClass(/on/);
+  // next keeps stepping until the last page, where it stays
+  await page.evaluate(() => window.PhoneBoxDemo.emit('goto', { step: 'next' }));
+  await expect.poll(dot).toBe(2);
+  await page.evaluate(() => window.PhoneBoxDemo.emit('goto', { step: 'next' }));
+  await expect.poll(dot).toBe(2);
+  // prev goes back, and stays at the first page
+  await page.evaluate(() => window.PhoneBoxDemo.emit('goto', { step: 'prev' }));
+  await expect.poll(dot).toBe(1);
+  await page.evaluate(() => window.PhoneBoxDemo.emit('goto', { step: 'prev' }));
+  await expect.poll(dot).toBe(0);
+  await page.evaluate(() => window.PhoneBoxDemo.emit('goto', { step: 'prev' }));
+  await expect.poll(dot).toBe(0);
+});
+
+test('two next requests in a row each step one page (#616)', async ({ page }) => {
+  await page.addInitScript((config) => localStorage.setItem('pb-demo-config', config), JSON.stringify({
+    night: { enabled: false }, rules: [], shortcuts: [], display: { idleReturnSec: 0 },
+    pages: [
+      { id: 'home', title: 'Home', widgets: [{ id: 'n1', type: 'note', x: 0, y: 0, w: 12, h: 6, options: { text: 'Home' } }] },
+      { id: 'mid', title: 'Mid', widgets: [{ id: 'n2', type: 'note', x: 0, y: 0, w: 12, h: 6, options: { text: 'Mid' } }] },
+      { id: 'end', title: 'End', widgets: [{ id: 'n3', type: 'note', x: 0, y: 0, w: 12, h: 6, options: { text: 'End' } }] },
+    ],
+  }));
+  await page.goto('/panel/');
+  await expect(page.locator('.w').first()).toBeVisible();
+  // back-to-back, with no wait between: the second request must start from the page the first one landed on
+  await page.evaluate(() => {
+    window.PhoneBoxDemo.emit('goto', { step: 'next' });
+    window.PhoneBoxDemo.emit('goto', { step: 'next' });
+  });
+  await expect.poll(() => activeDot(page), { timeout: 8000 }).toBe(2);
+});
+
+test('a page id called "next" keeps going through the rule queue (#616)', async ({ page }) => {
+  await page.addInitScript((config) => localStorage.setItem('pb-demo-config', config), JSON.stringify({
+    night: { enabled: false }, rules: [], shortcuts: [], display: { idleReturnSec: 0 },
+    pages: [
+      { id: 'home', title: 'Home', widgets: [{ id: 'n1', type: 'note', x: 0, y: 0, w: 12, h: 6, options: { text: 'Home' } }] },
+      { id: 'next', title: 'Next', widgets: [{ id: 'n2', type: 'note', x: 0, y: 0, w: 12, h: 6, options: { text: 'Next' } }] },
+    ],
+  }));
+  await page.goto('/panel/');
+  await expect(page.locator('.w').first()).toBeVisible();
+  // "next" here is a page id, not a step: a rule switches to it through the queue like any other page
+  await page.evaluate(() => window.PhoneBoxDemo.emit('goto', { page: 'next', rule: 'r1', name: 'The next page', hold: false }));
+  await expect.poll(() => activeDot(page), { timeout: 8000 }).toBe(1);
+});
+
 test('Stay cancels a rule page switch', async ({ page }) => {
   await page.goto('/panel/');
   await expect(page.locator('.w').first()).toBeVisible();
@@ -296,10 +369,48 @@ test('rules firing one after another do not bounce the screen', async ({ page })
 test('a Claude Code permission prompt can be answered', async ({ page }) => {
   await page.goto('/panel/');
   await expect(page.locator('.w').first()).toBeVisible();
-  await page.evaluate(() => window.PhoneBoxDemo.ask());
+  // a fixed low-risk sample: ask() without arguments picks one of the demo's
+  // samples at random, and two of them are high-risk, which would want a
+  // second tap and fail this single-tap test
+  await page.evaluate(() => window.PhoneBoxDemo.ask({
+    tool: 'Run a command', detail: 'git push origin main --force-with-lease',
+    description: 'Push the rebased branch', project: 'api-gateway', cwd: '/Users/me/work/api-gateway' }));
   const prompt = page.locator('#approval');
   await expect(prompt).toBeVisible();
   await prompt.getByRole('button', { name: 'Allow' }).click();
+  await expect(prompt).toBeHidden();
+});
+
+test('a high-risk prompt needs a second tap on Allow, and Always asks twice too', async ({ page }) => {
+  await page.goto('/panel/');
+  await expect(page.locator('.w').first()).toBeVisible();
+  const prompt = page.locator('#approval');
+  // Allow: the first tap only arms the button it landed on (the second tap
+  // must come after a pause: two taps under 400 ms are ignored as a double-click)
+  await page.evaluate(() => window.PhoneBoxDemo.ask({
+    tool: 'Write a file', detail: 'src/config/quota.json\n\n{ "weeklyCap": 10_000 }',
+    description: 'Rewrite the quota config', project: 'docs-site', highRisk: true }));
+  await expect(prompt).toBeVisible();
+  const allow = prompt.locator('#apAllow');
+  await allow.click();
+  await expect(prompt).toBeVisible(); // the card stays: the tap only armed the gate
+  await expect(allow).toContainText('Tap again to confirm');
+  await page.waitForTimeout(500);
+  await allow.click();
+  await expect(prompt).toBeHidden(); // the second tap answers
+  // Always: the same gate, on the button the user tapped
+  await page.evaluate(() => window.PhoneBoxDemo.ask({
+    tool: 'Write a file', detail: 'src/config/quota.json\n\n{ "weeklyCap": 10_000 }',
+    description: 'Rewrite the quota config', project: 'docs-site', highRisk: true, always: true }));
+  await expect(prompt).toBeVisible();
+  const always = prompt.locator('#apAlways');
+  // Always allow arms after the demo's configured 10 s countdown
+  await expect(always).toHaveText('Always allow', { timeout: 15_000 });
+  await always.click();
+  await expect(prompt).toBeVisible();
+  await expect(always).toContainText('Tap again to confirm');
+  await page.waitForTimeout(500);
+  await always.click();
   await expect(prompt).toBeHidden();
 });
 
@@ -808,15 +919,15 @@ test('the agents card shows only the agents at work, folds the idle ones behind 
     localStorage.removeItem('sess-idle');
   });
   await page.reload();
-  // the demo has 11 sessions: 3 idle for over 10 minutes are hidden
-  await expect(page.locator('.ai-card')).toHaveCount(8);
+  // the demo has 14 sessions: 7 at work, 3 finished in the last 10 minutes, 4 done longer ago are hidden
+  await expect(page.locator('.ai-card')).toHaveCount(10);
   await expect(page.locator('.ai-card.waiting .ai-pill')).toHaveText('Needs you');
   await expect(page.locator('.ai-card', { hasText: 'api-gateway' }).locator('.sess-meta')).toContainText('Opus 5.5 · 4.1M · 142k ctx');
   await page.locator('.ai-more').click();
-  await expect(page.locator('.ai-card')).toHaveCount(11);
-  await expect(page.locator('.ai-card.old')).toHaveCount(3);
+  await expect(page.locator('.ai-card')).toHaveCount(14);
+  await expect(page.locator('.ai-card.old')).toHaveCount(4);
   await page.locator('.ai-more').click();
-  await expect(page.locator('.ai-card')).toHaveCount(8);
+  await expect(page.locator('.ai-card')).toHaveCount(10);
   await expect(page.locator('.us-area .us-line')).toBeAttached();
   await expect(page.locator('.us-ticks span')).toHaveCount(5);
   await expect(page.locator('.us-bar')).toHaveCount(7);
@@ -833,4 +944,26 @@ test('a quota provider unused for over a month and with no limits is left out', 
     return m.quotaProviders().map((p) => p.id);
   });
   expect(ids).toEqual(['claude', 'old-but-limited']);
+});
+
+test('a gauge keeps its ring while the value does not change, and redraws it when it does', async ({ page }) => {
+  await page.goto('/panel/');
+  await expect(page.locator('.w').first()).toBeVisible();
+  const r = await page.evaluate(async () => {
+    const { D } = await import('/panel/main.js');
+    const { W } = await import('/panel/registry.js');
+    const box = document.createElement('section');
+    document.body.append(box);
+    const widget = W.gauge.create(box, { o: { metric: 'ram' }, page: { id: 'fixture' }, w: { id: 'gauge' } });
+    const state = (used) => ({ ...D.state, pc: { ...D.state?.pc, ramUsedGb: used, ramTotalGb: 32 } });
+    D.state = state(16); widget.update();
+    const first = box.querySelector('.g-dial svg');
+    D.state = state(16); widget.update();
+    const same = box.querySelector('.g-dial svg') === first;
+    D.state = state(24); widget.update();
+    const ring = box.querySelector('.g-dial svg');
+    return { same, redrawn: ring !== first, rings: box.querySelectorAll('.g-dial svg').length,
+      offset: ring.querySelector('.fg').getAttribute('stroke-dashoffset') };
+  });
+  expect(r).toEqual({ same: true, redrawn: true, rings: 1, offset: '66.0' });
 });

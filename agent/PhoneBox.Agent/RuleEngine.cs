@@ -8,8 +8,10 @@ namespace PhoneBox.Agent;
 
 /// <summary>
 /// Automation rules (Settings › Rules): checks every rule once a second and, when its condition starts to hold, switches
-/// the phone to a page, shows a notification or pushes a value. Rules marked "while active" undo their effect when the
-/// condition ends: the phone goes back to the page it was on and a pushed value is removed again.
+/// the phone to a page, shows a notification, pushes a value or shows the night screen (the "night" action has no event of
+/// its own: the phone shows the night screen while the rule is in its active list and goes back when it leaves it). Rules
+/// marked "while active" undo their effect when the condition ends: the phone goes back to the page it was on and a pushed
+/// value is removed again.
 /// </summary>
 public sealed class RuleEngine(ConfigStore config, PushStore push, SessionMonitor sessions, MediaMonitor media, SystemMonitor system,
     PrivacyMonitor privacy, CalendarMonitor calendar, ObsMonitor obs, QuotaMonitor quotas, GitHubMonitor github, BatteryMonitor batteries,
@@ -26,6 +28,9 @@ public sealed class RuleEngine(ConfigStore config, PushStore push, SessionMonito
         public bool Active;
         public long TrueSince;
         public long FalseSince;
+        // the events a "calendar-soon" rule has acted for since it became active: when windows overlap the condition
+        // never lets go, so the rule acts again for each event that comes up next
+        public readonly HashSet<string> Subjects = [];
     }
 
     // keyed by the rule's serialized form, so editing a rule ends the old version and starts the new one
@@ -89,11 +94,12 @@ public sealed class RuleEngine(ConfigStore config, PushStore push, SessionMonito
         foreach (var (key, rule) in keys)
         {
             if (!_states.TryGetValue(key, out var st)) _states[key] = st = new RuleState(rule);
-            var (holds, detail) = Allowed(rule, clock) ? Check(rule) : (false, "");
+            IReadOnlyList<(string Key, string Detail)>? subjects = null;
+            var (holds, detail) = Allowed(rule, clock) ? Check(rule, out subjects) : (false, "");
             if (holds) { st.FalseSince = 0; if (st.TrueSince == 0) st.TrueSince = now; }
             else { st.TrueSince = 0; if (st.FalseSince == 0) st.FalseSince = now; }
 
-            var sustainSec = rule.ForSec > 0 ? rule.ForSec : rule.When == "cpu-above" ? CpuSustainSec : 0;
+            var sustainSec = SustainSec(rule);
             var sustained = holds && now - st.TrueSince >= sustainSec * 1000L;
             var cooled = !_fired.TryGetValue(rule.Id, out var last) || now - last >= rule.CooldownMin * 60_000L;
 
@@ -101,12 +107,24 @@ public sealed class RuleEngine(ConfigStore config, PushStore push, SessionMonito
             {
                 st.Active = true;
                 _fired[rule.Id] = now;
+                foreach (var s in subjects ?? []) st.Subjects.Add(s.Key);
                 log.LogInformation("rule {Id} fired ({Detail})", rule.Id, detail);
                 Do(rule, detail);
+            }
+            else if (sustained && st.Active && cooled && subjects?.Where(s => !st.Subjects.Contains(s.Key)).ToList() is { Count: > 0 } fresh)
+            {
+                // still active, but for other events now (their window overlapped the last one's): act as on a new
+                // window, for those only
+                _fired[rule.Id] = now;
+                foreach (var s in fresh) st.Subjects.Add(s.Key);
+                var again = string.Join(" · ", fresh.Select(s => s.Detail));
+                log.LogInformation("rule {Id} fired again ({Detail})", rule.Id, again);
+                Do(rule, again);
             }
             else if (!holds && st.Active && (now - st.FalseSince >= ReleaseSec * 1000L || rule.When == "time"))
             {
                 st.Active = false;
+                st.Subjects.Clear();
                 log.LogInformation("rule {Id} ended", rule.Id);
                 if (rule.WhileActive) Undo(rule);
             }
@@ -154,7 +172,7 @@ public sealed class RuleEngine(ConfigStore config, PushStore push, SessionMonito
             case "notify":
                 var title = r.Name.Length > 0 ? r.Name : "PhoneBox";
                 var text = string.IsNullOrWhiteSpace(r.Text) ? detail : r.Text.Replace("{detail}", detail);
-                push.Emit("notify", JsonSerializer.SerializeToElement(new { title, text, level = r.Level ?? "info", wake = r.Level is "warn" or "error" }));
+                push.Emit("notify", JsonSerializer.SerializeToElement(new { title, text, level = r.Level ?? "info", wake = r.Level is "warn" or "error", sound = r.Sound ? true : (bool?)null }));
                 break;
             case "push" when !string.IsNullOrWhiteSpace(r.Key) && PushStore.ValidKey(r.Key):
                 var value = (r.PushValue ?? "true").Replace("{detail}", detail);
@@ -166,6 +184,10 @@ public sealed class RuleEngine(ConfigStore config, PushStore push, SessionMonito
                     && (target.Toggle || target.Cmd == "builtin:mute") && Shortcuts.State(target, push, audio) == true)
                     break;
                 if (Shortcuts.Run(cfgNow, r.Shortcut, log, push, audio) is { } error) log.LogWarning("rule {Id}: {Error}", r.Id, error);
+                break;
+            case "night":
+                // no event: the phone shows the night screen while the rule is in its active list and goes back when
+                // it leaves it (the list empties on a pause too, so the screen returns then as well)
                 break;
         }
     }
@@ -189,8 +211,36 @@ public sealed class RuleEngine(ConfigStore config, PushStore push, SessionMonito
         }
     }
 
-    private (bool Holds, string Detail) Check(RuleConfig r)
+    /// <summary>
+    /// How long the condition must hold before the rule acts: the rule's own seconds, or for the CPU's load and
+    /// temperature 15 s, so a CPU hovering around the limit or a one-second boost spike does not fire, end and fire again.
+    /// </summary>
+    internal static int SustainSec(RuleConfig rule) =>
+        rule.ForSec > 0 ? rule.ForSec : rule.When is "cpu-above" or "cpu-temp-above" ? CpuSustainSec : 0;
+
+    /// <summary>"A calendar event starts in N minutes": 10 by default, 1 to 120.</summary>
+    internal static int CalendarSoonMinutes(double? value) => (int)Math.Clamp(Math.Round(value ?? 10), 1, 120);
+
+    /// <summary>The CPU temperature (from the hardware sensors) at or above the limit, 85 °C by default.</summary>
+    internal static (bool Holds, string Detail) CpuTempAbove(double? temp, double? limit) =>
+        temp >= (limit ?? 85) ? (true, $"CPU {temp:0} °C") : (false, "");
+
+    /// <summary>How long a phone battery report counts: the panel sends one every 30 s while it runs.</summary>
+    internal const long PhoneReportFreshMs = 180_000;
+
+    /// <summary>
+    /// The phone's battery temperature (the panel's battery report) at or above the limit, 40 °C by default. Only a recent
+    /// report counts: a phone that went away must not stay "hot" on its last reading.
+    /// </summary>
+    internal static (bool Holds, string Detail) PhoneBatteryTempAbove(PhoneBatteryReport? report, double? limit, long nowMs) =>
+        report?.Temp is { } temp && nowMs - report.At < PhoneReportFreshMs && temp >= (limit ?? 40)
+            ? (true, $"Phone battery {temp:0} °C") : (false, "");
+
+    /// <param name="subjects">For conditions that can move from one thing to another while they hold (the calendar's next
+    /// events), the things that hold it now, each with its own detail; null for the rest.</param>
+    private (bool Holds, string Detail) Check(RuleConfig r, out IReadOnlyList<(string Key, string Detail)>? subjects)
     {
+        subjects = null;
         var match = r.Match?.Trim() ?? "";
         var names = match.Split('|', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         switch (r.When)
@@ -240,6 +290,19 @@ public sealed class RuleEngine(ConfigStore config, PushStore push, SessionMonito
                 var ev = calendar.Current(names);
                 return ev is null ? (false, "") : (true, ev.Title);
             }
+            case "calendar-soon":
+            {
+                var next = calendar.StartingSoon(names, CalendarSoonMinutes(r.Value));
+                if (next.Count == 0) return (false, "");
+                // the feed tells apart same-titled events at the same time from two calendars, even with the same name;
+                // the start, a recurring event's occurrences
+                subjects = next.Select(e => ($"{e.Source}|{e.Start}|{e.Title}", e.Title)).ToList();
+                return (true, string.Join(" · ", next.Select(e => e.Title)));
+            }
+            case "cpu-temp-above":
+                return CpuTempAbove(system.Snapshot()?.CpuTemp, r.Value);
+            case "phone-battery-temp-above":
+                return PhoneBatteryTempAbove(ChargeGuard.LastReport, r.Value, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
             case "cpu-above":
             {
                 var cpu = system.Snapshot()?.Cpu;
@@ -432,15 +495,37 @@ public sealed class RuleEngine(ConfigStore config, PushStore push, SessionMonito
     [DllImport("user32.dll")] private static extern nint GetForegroundWindow();
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(nint hwnd, out uint processId);
 #else
-    private static string? FrontAppOs()
+    /// <summary>KDE Plasma under Wayland: KWin reports the window in front. Made on an ask; while this isn't (yet) such a
+    /// session it is looked for again every 30 s, since an agent started at login can see the session only later.</summary>
+    private KWinFrontWindow? _kwin;
+    private long _kwinLookedAt = long.MinValue / 2;
+
+    private KWinFrontWindow? KWin()
     {
-        // macOS: System Events, same Accessibility permission as sending keys. Linux: xdotool on X11 only;
-        // under Wayland there is no desktop-wide frontmost-app query, so the rule simply stays off.
+        if (_kwin is null && Environment.TickCount64 - _kwinLookedAt >= 30_000)
+        {
+            _kwinLookedAt = Environment.TickCount64;
+            _kwin = KWinFrontWindow.TryCreate();
+        }
+        return _kwin;
+    }
+
+    private string? FrontAppOs()
+    {
+        // macOS: System Events, same Accessibility permission as sending keys. Linux: xdotool on X11; under Wayland
+        // KDE Plasma's KWin tells (a script loaded only while a rule asks); other Wayland desktops have no
+        // desktop-wide frontmost-app query, so the rule simply stays off.
         if (OperatingSystem.IsMacOS())
             return Sh.Run("osascript", "-e", "tell application \"System Events\" to get name of first process whose frontmost is true")?.Trim() is { Length: > 0 } app ? app : null;
         if (Environment.GetEnvironmentVariable("WAYLAND_DISPLAY") is null)
             return Sh.Run("xdotool", "getactivewindow", "getwindowclassname")?.Trim() is { Length: > 0 } cls ? cls : null;
-        return null;
+        return KWin()?.Current() is { Length: > 0 } front ? front : null;
+    }
+
+    public override void Dispose()
+    {
+        _kwin?.Dispose(); // unloads the KWin script when the agent stops
+        base.Dispose();
     }
 #endif
 }

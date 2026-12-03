@@ -22,7 +22,12 @@ page lists what reviews keep asking for; following it gets a pull request merged
   paired key. Settings, pairing and tests stay local. **Adding a path to that allow-list is a security decision**:
   say in the pull request why the phone needs it.
 - **The phone sends ids, never commands, paths or URLs.** Shortcuts, command widgets, apps and calendars are defined
-  on the computer; the phone asks for one by id, and the agent looks it up in its own settings.
+  on the computer; the phone asks for one by id, and the agent looks it up in its own settings. The two exceptions
+  are text for Claude Code by design, as if typed in its terminal: the reply to a finished turn (`claude.replyOnStop`)
+  and a typed answer to one of its questions (`claude.typedAnswers`, only with `claude.answerQuestions`). Both are off
+  by default, go only from a paired phone through the approval path to Claude Code's own hook (`Stop`,
+  `PermissionRequest`), run under the session's permission mode, and are never logged or kept. A picked choice is not
+  an exception: the agent accepts only one of the choices it put on the card.
 - **Anything that controls the computer goes through a per-widget option** (like Docker's `control` or the processes
   widget's `allowKill`) that the agent checks with `Widgets(enabledPagesOnly: true)`, so removing or hiding the
   widget turns it off. New features that start programs, record or send data are off by default.
@@ -56,7 +61,8 @@ page lists what reviews keep asking for; following it gets a pull request merged
   (`compat.js` fills in the newer DOM APIs) and scales widgets fully from Chrome 105 (container query units); below
   that, `index.html` shows an update notice from a plain script that runs even when the panel's modules don't. The
   last WebView for Android 6 is 106, so widgets scale fully on Android 6; for Android 5 it is 95, so widgets there don't
-  scale as well. Calls above API 21 need a version check (`./gradlew lintRelease` reports them as NewApi). Changing `minSdk` needs `./gradlew lintDebug` to pass and a note on the devices
+  scale as well. Newer syntax can't be filled in (one `||=` stops the whole module from parsing), so `syntax-level.spec.js`
+  checks the panel's code for the newer syntax that has caused this (logical assignment, private methods, class static blocks). Calls above API 21 need a version check (`./gradlew lintRelease` reports them as NewApi). Changing `minSdk` needs `./gradlew lintDebug` to pass and a note on the devices
   and WebView versions you tried.
 - **Don't change behaviour users rely on** (removing a choice, renaming a setting, changing a default) without
   migrating existing settings and saying so in the pull request.

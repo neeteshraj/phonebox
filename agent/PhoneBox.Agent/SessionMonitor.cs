@@ -8,12 +8,18 @@ namespace PhoneBox.Agent;
 
 /// <param name="Status">busy | waiting | shell | idle</param>
 /// <param name="Title">The chat's title: carried only while the user shares session titles — Claude Code's own setting, "Show OpenCode session titles" for OpenCode, or "Show Antigravity chat titles on the phone" for Antigravity.</param>
+/// <param name="Heartbeat">The timestamp the tool's own freshness is judged on (WorkBuddy's lastHeartbeat).
+/// Distinct from <see cref="AgentSession.Since"/>: a status-change time is not a heartbeat. Null for
+/// tools that report no heartbeat, so a stale badge keyed on this never fires for them.</param>
+/// <param name="Recent">Whether the tool's own feed (WorkBuddy's heartbeat) is fresh, judged on this
+/// computer's clock — not the phone's. Null for tools that report no feed freshness.</param>
 public sealed record AgentSession(string Id, string Tool, string Name, string Project, string Status,
     string? WaitingFor, long Since, long StartedAt, int? Pid = null,
     string? Model = null, string? Effort = null, long? TotalTokens = null, long? InputTokens = null,
     long? OutputTokens = null, long? CachedInputTokens = null, long? ReasoningTokens = null,
     long? LastInputTokens = null, long? ContextWindow = null, long? TurnStartedAt = null,
     string? Outcome = null, string? LastTool = null, string? Title = null,
+    long? Heartbeat = null, bool? Recent = null,
     // the project folder, for SessionPrompts; stays on the PC (not in the "work" JSON)
     [property: JsonIgnore] string? Cwd = null);
 
@@ -25,13 +31,19 @@ public sealed record AgentSession(string Id, string Tool, string Name, string Pr
 ///  - Cursor (opt-in): recent agent transcripts under ~/.cursor/projects/*/agent-transcripts
 ///  - Antigravity (opt-in): recent user transcripts under ~/.gemini/antigravity/brain and ~/.gemini/antigravity-cli/brain
 ///  - OpenCode: recent sessions from the local HTTP API of its background service (native and in WSL)
+///  - Pi (opt-in): recent sessions from the JSONL files under ~/.pi/agent/sessions
+///  - Gentle Shell (opt-in): recent sessions from the JSONL files under ~/.gentle-shell/agent/sessions (Gentle Shell
+///    is Pi with its own agent folder, so it is read by the same reader and shown as its own tool)
 /// </summary>
 public sealed partial class SessionMonitor(ILogger<SessionMonitor> log, ConfigStore? config = null) : BackgroundService
 {
     private static readonly string Home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
     private readonly ConcurrentDictionary<string, string> _codexCwd = new();
     private readonly ConcurrentDictionary<string, (DateTime LastWrite, long Length, CodexDetails Details)> _codexDetails = new();
-    private volatile IReadOnlyList<AgentSession> _sessions = [];
+    // the rows and the extra Claude Code folder each was read from (session id -> folder), published together so a
+    // conversation is read from the folder that produced its row
+    private sealed record Published(IReadOnlyList<AgentSession> Sessions, IReadOnlyDictionary<string, string> ExtraDirs);
+    private volatile Published _pub = new([], new Dictionary<string, string>());
     private string? _discoveryRoot;
     private long _nextDiscovery;
     private string[] _candidateFiles = [];
@@ -45,24 +57,40 @@ public sealed partial class SessionMonitor(ILogger<SessionMonitor> log, ConfigSt
     /// The sessions, for everything that sends them anywhere (the live stream, /api/work, the rules). This is the one
     /// place they leave this class, so the title settings are applied here: Claude Code's chats carry a title only
     /// while Settings › Claude Code › "Show session titles on the phone" is on, OpenCode's only while
-    /// Settings › General › "Show OpenCode session titles" is on, and Antigravity's only while
-    /// Settings › General › "Show Antigravity chat titles on the phone" is on. An OpenCode row whose sharing was just turned off
+    /// Settings › General › "Show OpenCode session titles" is on, Antigravity's only while
+    /// Settings › General › "Show Antigravity chat titles on the phone" is on, and Pi's only while
+    /// Settings › General › "Show Pi session titles" is on. An OpenCode row whose sharing was just turned off
     /// also loses the title from its Name — the reader puts the short session id there when titles are off, and the
     /// next monitor refresh (about two seconds) does the same; until then this keeps the title off the phone.
     /// </summary>
-    public IReadOnlyList<AgentSession> Snapshot()
+    public IReadOnlyList<AgentSession> Snapshot() => Shown(_pub.Sessions);
+
+    /// <summary>The sessions (as <see cref="Snapshot"/>) and the extra Claude Code config folder <paramref name="sessionId"/>
+    /// runs from (null for ~/.claude and WSL), both from one published read.</summary>
+    public (IReadOnlyList<AgentSession> Sessions, string? ClaudeDir) ConversationSource(string sessionId)
     {
-        var all = _sessions;
+        var p = _pub;
+        return (Shown(p.Sessions), p.ExtraDirs.GetValueOrDefault(sessionId));
+    }
+
+    private IReadOnlyList<AgentSession> Shown(IReadOnlyList<AgentSession> all)
+    {
+        if (all.Any(s => s.Tool == "workbuddy") && config?.Get().WorkBuddy.Sessions != true)
+            all = all.Where(s => s.Tool != "workbuddy").ToList();
         if (!all.Any(s => s.Title is not null)) return all;
         var claude = ShareTitles;
         var opencode = config?.Get().OpenCode.ShareSessionTitles ?? false;
         var antigravity = config?.Get().Antigravity.ShareSessionTitles ?? false;
-        if (claude && opencode && antigravity) return all;
+        var pi = config?.Get().Pi.ShareSessionTitles ?? false;
+        var gentleShell = config?.Get().GentleShell.ShareSessionTitles ?? false;
+        if (claude && opencode && antigravity && pi && gentleShell) return all;
         return all.Select(s => s.Tool switch
         {
             "claude" when !claude => s with { Title = null },
             "opencode" when !opencode => s with { Title = null, Name = OpenCodeSessions.ShortId(s.Id["opencode:".Length..]) },
             "antigravity" when !antigravity => s with { Title = null },
+            "pi" when !pi => s with { Title = null },
+            "gentle-shell" when !gentleShell => s with { Title = null },
             _ => s,
         }).ToList();
     }
@@ -70,7 +98,7 @@ public sealed partial class SessionMonitor(ILogger<SessionMonitor> log, ConfigSt
     private bool ShareTitles => config?.Get().Claude.ShareSessionTitles ?? false;
 
     /// <summary>For tests: what the monitor has read, without running its loop.</summary>
-    internal IReadOnlyList<AgentSession> Sessions { set => _sessions = value; }
+    internal IReadOnlyList<AgentSession> Sessions { set => _pub = _pub with { Sessions = value }; }
 
     protected override async Task ExecuteAsync(CancellationToken ct)
     {
@@ -78,8 +106,15 @@ public sealed partial class SessionMonitor(ILogger<SessionMonitor> log, ConfigSt
         {
             var list = new List<AgentSession>();
             try { list.AddRange(ReadClaude(titles: ShareTitles)); } catch (Exception ex) { log.LogDebug("claude sessions: {Msg}", ex.Message); }
+            var (extraRows, extraDirs) = ReadExtraClaude(config?.Get().Claude.ExtraCredentialDirs ?? [], taken: list.Select(s => s.Id).ToList());
+            list.AddRange(extraRows);
             try { list.AddRange(ReadCodex()); } catch (Exception ex) { log.LogDebug("codex sessions: {Msg}", ex.Message); }
             try { list.AddRange(ReadGrok()); } catch (Exception ex) { log.LogDebug("grok sessions: {Msg}", ex.Message); }
+            if (config?.Get().WorkBuddy.Sessions == true)
+            {
+                try { list.AddRange(ReadWorkBuddy()); }
+                catch (Exception ex) { log.LogDebug("workbuddy sessions: {Kind}", ex.GetType().Name); }
+            }
             // OpenCode sessions are off until Settings › General › "Show OpenCode sessions" is enabled; while off,
             // the service is not read at all — not even the every-2-seconds GET.
             if (config?.Get().OpenCode.Sessions == true)
@@ -96,6 +131,20 @@ public sealed partial class SessionMonitor(ILogger<SessionMonitor> log, ConfigSt
             {
                 try { list.AddRange(ReadCursor()); } catch (Exception ex) { log.LogDebug("cursor sessions: {Msg}", ex.Message); }
             }
+            // Pi and Gentle Shell sessions are each off until their switch in Settings › General is enabled. They share
+            // one session format and one reader; only the agent folder and the tool id differ, so a machine with both
+            // shows two entries.
+            var piSources = PiSources(config?.Get().Pi, config?.Get().GentleShell);
+            var piTitles = config?.Get().Pi.ShareSessionTitles == true;
+            var shellTitles = config?.Get().GentleShell.ShareSessionTitles == true;
+            foreach (var source in piSources)
+            {
+                try { list.AddRange(ReadPi(source.SessionsRoot, titles: source.Tool == PiTool ? piTitles : shellTitles, tool: source.Tool)); }
+                catch (Exception ex) { log.LogDebug("{Tool} sessions: {Msg}", source.Tool, ex.Message); }
+            }
+            // A switch that is now off forgets its own folder, so the privacy page's "turning the setting off forgets
+            // what was read" holds for each agent while the other keeps running.
+            TrimPiCache(piSources.Select(source => source.SessionsRoot));
             // Antigravity sessions are off until Settings › General › Antigravity sessions is enabled.
             if (config?.Get().Antigravity.Sessions == true)
             {
@@ -110,7 +159,7 @@ public sealed partial class SessionMonitor(ILogger<SessionMonitor> log, ConfigSt
             var cfg = config?.Get();
             try { list.AddRange(ReadWsl(cfg?.Claude.WatchWsl == true, cfg?.Cursor.Sessions == true && cfg.Cursor.WatchWsl)); }
             catch (Exception ex) { log.LogDebug("wsl sessions: {Msg}", ex.Message); }
-            _sessions = list;
+            _pub = new(list, extraDirs);
             ClaudeTranscript.Trim(list.Where(s => s.Tool == "claude").Select(s => s.Id["claude:".Length..]), config?.Get().Claude.ShareConversation ?? false);
             await Task.Delay(2000, ct);
         }
@@ -132,6 +181,31 @@ public sealed partial class SessionMonitor(ILogger<SessionMonitor> log, ConfigSt
     /// <summary>The home to read a session's conversation from: null for a native session, and for a WSL session only
     /// while its distro still runs (asked right before the read, so a distro that stopped since is not started by it).</summary>
     /// <param name="usable">False for a WSL session whose distro has stopped: nothing may be read for it.</param>
+    /// <summary>Claude Code sessions of the extra config folders (Settings › Claude Code › other accounts). An id in
+    /// <paramref name="taken"/> (already read from ~/.claude) is left out, so its row and its conversation come from one folder. Also returns the folder each row was read from (session id -> folder).</summary>
+    internal (List<AgentSession> Rows, Dictionary<string, string> Dirs) ReadExtraClaude(IReadOnlyList<ClaudeCredentialDir> extra, Func<int, bool>? isAlive = null, IEnumerable<string>? taken = null)
+    {
+        var list = new List<AgentSession>();
+        var dirs = new Dictionary<string, string>();
+        var seen = new HashSet<string>(taken ?? []);
+        foreach (var d in extra)
+        {
+            var dir = d.FullPath();
+            try
+            {
+                foreach (var s in ReadClaude(isAlive: isAlive, titles: ShareTitles, configDir: dir))
+                {
+                    // one source per id: a folder listed twice, or a session copied from another account, shows once
+                    if (!seen.Add(s.Id)) continue;
+                    list.Add(s);
+                    dirs[s.Id] = dir;
+                }
+            }
+            catch (Exception ex) { log.LogDebug("claude sessions ({Label}): {Msg}", d.Label, ex.Message); }
+        }
+        return (list, dirs);
+    }
+
     public string? ConversationHome(string sessionId, out bool usable, Func<string, bool>? isRunning = null)
     {
         usable = true;
@@ -179,6 +253,76 @@ public sealed partial class SessionMonitor(ILogger<SessionMonitor> log, ConfigSt
         return _wslSessions = list;
     }
 
+    /// <summary>
+    /// Reads WorkBuddy's live status files. No transcript or database is opened.
+    /// The status files (as of WorkBuddy 2.176) carry: pid, lastHeartbeat, sessionId, cwd,
+    /// startedAt, kind, processIdentity, updatedAt — and nothing about what the chat
+    /// is doing: no waitingFor, no outcome, no approval flag (checked against real
+    /// files). So a file whose heartbeat is under 90 s old reads busy; one over 90 s
+    /// whose process still runs reads "unknown" — fail-loud, a lost feed never shows
+    /// as a healthy one. A dead process's file is dropped, as before. When a future
+    /// WorkBuddy writes a "status" (or "outcome") string there, a known state
+    /// (working/completed/stopped/failed) is used as it is and any other word is
+    /// judged by the heartbeat — nothing is taken at its word.
+    /// </summary>
+    internal static IEnumerable<AgentSession> ReadWorkBuddy(string? homeDir = null, Func<int, bool>? isAlive = null, long? nowMs = null)
+    {
+        var home = homeDir ?? Home;
+        var now = nowMs ?? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        var alive = isAlive ?? Alive;
+        var folder = Path.Combine(home, ".workbuddy", "sessions");
+        if (!Directory.Exists(folder)) yield break;
+        foreach (var file in Directory.EnumerateFiles(folder, "*.json"))
+        {
+            AgentSession? session = null;
+            try
+            {
+                using var doc = JsonDocument.Parse(File.ReadAllText(file));
+                var root = doc.RootElement;
+                if (!root.TryGetProperty("pid", out var id) || !id.TryGetInt32(out var pid) || pid <= 0)
+                    continue;
+                if (Str(root, "kind") == "prewarm") continue;
+                var sessionId = Str(root, "sessionId");
+                var cwd = Str(root, "cwd") ?? "";
+                var project = WorkBuddyNames.For(cwd, home) ?? Path.GetFileName(cwd.TrimEnd('\\', '/'));
+                var started = Long(root, "startedAt") ?? 0;
+                var heartbeat = Long(root, "lastHeartbeat") ?? Long(root, "updatedAt") ?? started;
+                var recent = heartbeat > 0 && now >= heartbeat && now - heartbeat < 90_000;
+                // No live file today carries a status/outcome field (checked against real
+                // files, WorkBuddy 2.176): when a future version writes one there, a known
+                // state (working/completed/stopped/failed) becomes the row's state as it
+                // is — "working" means a turn still runs, and any word outside the known
+                // set is judged by the heartbeat's freshness, never taken at its word.
+                // Nothing is invented while no field is there: a heartbeat over 90 s with
+                // no outcome reads "unknown".
+                var outcome = Str(root, "status") ?? Str(root, "outcome");
+                // a future version may name states we have never seen ("waiting"…): a word
+                // outside the known set says nothing on its own, so it is judged by the
+                // heartbeat's freshness instead of being taken at its word
+                outcome = outcome switch
+                {
+                    "completed" or "stopped" or "failed" => outcome,
+                    _ => null,
+                };
+                var status = outcome ?? (recent ? "busy" : "unknown");
+                if (!alive(pid)) continue; // a dead process's file is dropped, as before
+                session = new AgentSession(
+                    Id: "workbuddy:" + (string.IsNullOrWhiteSpace(sessionId) ? pid.ToString() : sessionId),
+                    Tool: "workbuddy", Name: project, Project: project, Status: status,
+                    WaitingFor: null, Since: Long(root, "updatedAt") ?? heartbeat, StartedAt: started, Pid: pid,
+                    Model: Str(root, "model"), Outcome: outcome,
+                    // the heartbeat the row's own freshness is judged on, not the status-change time
+                    Heartbeat: heartbeat,
+                    // the feed's freshness as this computer judges it, so the phone never compares
+                    // its own clock against the computer's timestamps
+                    Recent: recent);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
+            { /* The status file can be replaced between poll ticks. */ }
+            if (session is not null) yield return session;
+        }
+    }
+
     // CodexBar runs `claude` in <Application Support or temp>/CodexBar/ClaudeProbe to read usage.
     // Match only that exact directory so real projects that merely contain "CodexBar" stay visible.
     internal static bool IsCodexBarProbe(string cwd) =>
@@ -193,12 +337,13 @@ public sealed partial class SessionMonitor(ILogger<SessionMonitor> log, ConfigSt
     /// home on the \\wsl.localhost share): whether the Linux process with this PID and start time (the status file's
     /// procStart, in clock ticks) still runs. Its PIDs mean nothing to Windows, so they are neither checked against
     /// Windows processes nor handed on (<see cref="AgentSession.Pid"/> stays null).</param>
+    /// <param name="configDir">A Claude Code config folder (CLAUDE_CONFIG_DIR) to read instead of &lt;home&gt;/.claude.</param>
     internal static IEnumerable<AgentSession> ReadClaude(string? homeDir = null, Func<int, bool>? isAlive = null, bool titles = false,
-        Func<int, long?, bool>? linuxAlive = null)
+        Func<int, long?, bool>? linuxAlive = null, string? configDir = null)
     {
-        var home = homeDir ?? Home;
+        var claudeDir = configDir ?? Path.Combine(homeDir ?? Home, ".claude");
         var aliveCheck = isAlive ?? Alive;
-        var dir = Path.Combine(home, ".claude", "sessions");
+        var dir = Path.Combine(claudeDir, "sessions");
         if (!Directory.Exists(dir)) yield break;
         foreach (var file in Directory.EnumerateFiles(dir, "*.json"))
         {
@@ -236,7 +381,7 @@ public sealed partial class SessionMonitor(ILogger<SessionMonitor> log, ConfigSt
                     Since: Long(r, "statusUpdatedAt") ?? Long(r, "updatedAt") ?? 0,
                     StartedAt: Long(r, "startedAt") ?? 0,
                     Pid: linuxAlive is null ? pid : null,
-                    Title: titles ? ClaudeTitle(home, r, cwd, name, project) : null,
+                    Title: titles ? ClaudeTitle(claudeDir, r, cwd, name, project) : null,
                     Cwd: cwd);
             }
             catch { /* file was being written: retry on the next pass */ }
@@ -254,13 +399,13 @@ public sealed partial class SessionMonitor(ILogger<SessionMonitor> log, ConfigSt
     /// transcript at ~/.claude/projects/&lt;folder&gt;/&lt;sessionId&gt;.jsonl. Only the two title records are read: no
     /// prompts, replies or tool arguments. Null while the chat has no title yet.
     /// </summary>
-    internal static string? ReadClaudeTitle(string home, string cwd, string sessionId)
+    internal static string? ReadClaudeTitle(string claudeDir, string cwd, string sessionId)
     {
         try
         {
             // Claude Code names the folder after the working directory with every other character turned into "-"
             var folder = System.Text.RegularExpressions.Regex.Replace(cwd, "[^A-Za-z0-9]", "-");
-            var path = Path.Combine(home, ".claude", "projects", folder, sessionId + ".jsonl");
+            var path = Path.Combine(claudeDir, "projects", folder, sessionId + ".jsonl");
             var info = new FileInfo(path);
             if (!info.Exists) return null;
             TitleCache.TryGetValue(path, out var cached);
@@ -310,10 +455,10 @@ public sealed partial class SessionMonitor(ILogger<SessionMonitor> log, ConfigSt
     /// The chat's title: what the user named it, else the title Claude Code wrote (a derived name in the status file is
     /// only a placeholder such as "develop-int-61"). Null when there is none yet, or it is just the folder name.
     /// </summary>
-    private static string? ClaudeTitle(string home, JsonElement status, string cwd, string name, string project)
+    private static string? ClaudeTitle(string claudeDir, JsonElement status, string cwd, string name, string project)
     {
         var fromName = Str(status, "nameSource") != "derived" && Str(status, "name") is not null;
-        var title = CleanTitle(fromName ? name : Str(status, "sessionId") is { Length: > 0 } id ? ReadClaudeTitle(home, cwd, id) : null);
+        var title = CleanTitle(fromName ? name : Str(status, "sessionId") is { Length: > 0 } id ? ReadClaudeTitle(claudeDir, cwd, id) : null);
         return title is null || title == project ? null : title;
     }
 
@@ -411,17 +556,22 @@ public sealed partial class SessionMonitor(ILogger<SessionMonitor> log, ConfigSt
         long? OutputTokens, long? CachedInputTokens, long? ReasoningTokens, long? LastInputTokens,
         long? ContextWindow, long? LastActivityAt, long? TurnStartedAt, string? Lifecycle, string? LastTool, long ReadOffset);
 
-    /// <summary>Scans metadata and counters once, then follows appended lines; no prompts or tool arguments leave the Mac.</summary>
+    /// <summary>
+    /// A line longer than this is skipped unread when following a rollout. The lines read (token counts, turn context,
+    /// tool calls) are small; the long ones are base instructions and tool output (#1048).
+    /// </summary>
+    internal const int MaxCodexLineBytes = 4 * 1024 * 1024;
+
+    /// <summary>
+    /// Scans metadata and counters once, then follows appended lines; no prompts or tool arguments leave the Mac.
+    /// The file is read a block at a time and only the lines that can carry a counter are parsed, so a rollout of
+    /// hundreds of megabytes costs a bounded buffer, not several times its size (#1048).
+    /// </summary>
     private static CodexDetails ReadCodexDetails(string path, CodexDetails? previous, long previousLength)
     {
         using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
         var start = previous is null ? 0 : previousLength;
         fs.Seek(start, SeekOrigin.Begin);
-        using var buffer = new MemoryStream();
-        fs.CopyTo(buffer);
-        var bytes = buffer.ToArray();
-        var complete = Array.LastIndexOf(bytes, (byte)'\n') + 1;
-        var lines = Encoding.UTF8.GetString(bytes, 0, complete).Split('\n');
         var model = previous?.Model;
         var effort = previous?.Effort;
         var lifecycle = previous?.Lifecycle;
@@ -435,15 +585,17 @@ public sealed partial class SessionMonitor(ILogger<SessionMonitor> log, ConfigSt
         var reasoningTokens = previous?.ReasoningTokens;
         var lastInputTokens = previous?.LastInputTokens;
         var contextWindow = previous?.ContextWindow;
-        foreach (var l in lines)
+        var complete = ForEachLine(fs, MaxCodexLineBytes, line =>
         {
-            if (!l.Contains("\"event_msg\"") && !l.Contains("\"turn_context\"")
-                && !l.Contains("\"custom_tool_call\"") && !l.Contains("\"function_call\"")) continue;
+            var span = line.Span;
+            if (span.IndexOf("\"event_msg\""u8) < 0 && span.IndexOf("\"turn_context\""u8) < 0
+                && span.IndexOf("\"custom_tool_call\""u8) < 0 && span.IndexOf("\"function_call\""u8) < 0) return;
+            if (span.StartsWith("\uFEFF"u8)) line = line[3..];
             try
             {
-                using var doc = JsonDocument.Parse(l);
+                using var doc = JsonDocument.Parse(line);
                 var root = doc.RootElement;
-                if (!root.TryGetProperty("payload", out var payload)) continue;
+                if (!root.TryGetProperty("payload", out var payload)) return;
                 var type = Str(root, "type");
                 var eventType = Str(payload, "type");
                 var ts = DateTimeOffset.TryParse(Str(root, "timestamp"), out var dt) ? dt.ToUnixTimeMilliseconds() : (long?)null;
@@ -478,9 +630,52 @@ public sealed partial class SessionMonitor(ILogger<SessionMonitor> log, ConfigSt
                     lastTool = Str(payload, "name") ?? lastTool;
             }
             catch (JsonException) { }
-        }
+        });
         return new CodexDetails(model, effort, totalTokens, inputTokens, outputTokens, cachedInputTokens,
             reasoningTokens, lastInputTokens, contextWindow, lastActivityAt, turnStartedAt, lifecycle, lastTool, start + complete);
+    }
+
+    /// <summary>
+    /// Calls <paramref name="onLine"/> for each complete line from the stream's position (without its newline), reading
+    /// a block at a time into one buffer. A line longer than <paramref name="maxLine"/> bytes is skipped without being
+    /// held. Returns how many bytes the complete lines took, so a line still being written is read again next time.
+    /// </summary>
+    internal static long ForEachLine(Stream stream, int maxLine, Action<ReadOnlyMemory<byte>> onLine)
+    {
+        var most = maxLine + 1;   // a line of maxLine bytes and its newline
+        var buf = new byte[Math.Min(64 * 1024, most)];
+        int len = 0;              // bytes held in buf
+        long bufAt = 0;           // where buf[0] is, counted from the stream's position
+        long complete = 0;        // the end of the last complete line, counted the same way
+        var skipping = false;     // the current line passed maxLine: its bytes are dropped until its newline
+        while (true)
+        {
+            if (len == buf.Length)
+            {
+                if (buf.Length >= most) { skipping = true; bufAt += len; len = 0; }
+                else Array.Resize(ref buf, (int)Math.Min((long)buf.Length * 2, most));
+            }
+            var n = stream.Read(buf, len, buf.Length - len);
+            if (n <= 0) return complete;
+            var from = len;
+            len += n;
+            var lineStart = 0;
+            int nl;
+            while ((nl = Array.IndexOf(buf, (byte)'\n', from, len - from)) >= 0)
+            {
+                if (!skipping) onLine(buf.AsMemory(lineStart, nl - lineStart));
+                skipping = false;
+                lineStart = from = nl + 1;
+                complete = bufAt + lineStart;
+            }
+            if (skipping) { bufAt += len; len = 0; continue; }
+            if (lineStart > 0)
+            {
+                Buffer.BlockCopy(buf, lineStart, buf, 0, len - lineStart);
+                len -= lineStart;
+                bufAt += lineStart;
+            }
+        }
     }
 
     /// <summary>
@@ -722,5 +917,83 @@ public sealed partial class SessionMonitor(ILogger<SessionMonitor> log, ConfigSt
 /// <summary>The "work" data the phone gets, on the live stream and on the polling path alike: sessions and GitHub.</summary>
 public static class WorkFeed
 {
-    public static object Build(SessionMonitor sessions, GitHubMonitor gh) => new { sessions = sessions.Snapshot(), github = gh.Snapshot() };
+    // The WorkBuddy facts the phone's self-check card shows: whether the hook is installed in
+    // ~/.workbuddy/settings.json (a plain flag — the path itself stays on this computer, it names
+    // the user's home folder), and the approval and session switches from the config (booleans
+    // again; the config file itself never leaves this computer). WorkBuddy rows are only sent
+    // while sessions are shared, so the switches ride along every "work" frame for the card to read.
+    public static object Build(SessionMonitor sessions, GitHubMonitor gh, WorkBuddyConfig? workbuddy = null,
+        bool hookInstalled = false, string? homeDir = null)
+    {
+        // one published read for both the rows and the progress keyed by them: two Snapshot() calls could answer
+        // across a refresh, and a progress entry would then name a row this frame does not carry
+        var rows = sessions.Snapshot();
+        return new
+        {
+            sessions = rows,
+            github = gh.Snapshot(),
+            workbuddy = workbuddy is null ? null : new { installed = hookInstalled, approvals = workbuddy.PhoneApprovals, sessions = workbuddy.Sessions,
+                // how far the session row itself draws a chat's steps; the panel reads it from this frame
+                progressDetail = workbuddy.ProgressDetail.ToString().ToLowerInvariant() },
+            progress = Progress(rows, workbuddy?.ShowProgress == true, workbuddy?.ShareSessionTitles == true, homeDir,
+                steps: workbuddy is { ProgressDetail: not WorkBuddyProgressDetail.Off }),
+            changes = Changes(rows, workbuddy?.ShowProgress == true, workbuddy?.ShareSessionTitles == true, homeDir),
+        };
+    }
+
+    /// <summary>
+    /// What each chat's last turn changed, keyed like <see cref="Progress"/>. A finished turn can then say "changed 3
+    /// files · +127 −40" instead of only that it finished. Read under the same switch: a chat whose steps are not
+    /// shared has no reason to share what it touched either. <paramref name="titles"/> is the second switch and only
+    /// drops the file names: the counts above are numbers and stay.
+    /// </summary>
+    internal static Dictionary<string, WorkChangeSummary> Changes(IReadOnlyList<AgentSession> rows, bool show, bool titles, string? homeDir)
+    {
+        var changes = new Dictionary<string, WorkChangeSummary>(StringComparer.Ordinal);
+        if (!show) return changes;
+        foreach (var row in rows)
+        {
+            if (row.Tool != "workbuddy") continue;
+            if (!row.Id.StartsWith(WorkBuddySessionPrefix, StringComparison.Ordinal)) continue;
+            // one bad row must not fail the frame: a status file can carry an id that becomes an unusable path,
+            // and a reader that throws here would take down /api/work and every live stream for this phone.
+            try
+            {
+                if (WorkBuddyChanges.Latest(row.Id[WorkBuddySessionPrefix.Length..], homeDir, titles) is { } change)
+                    changes[row.Id] = change;
+            }
+            catch (Exception) { /* skip this row; every other chat still gets its summary */ }
+        }
+        return changes;
+    }
+
+    /// <summary>
+    /// Each chat's step count, keyed by the id the phone already holds that chat under, so drawing a row needs no
+    /// second lookup. Kept beside the rows rather than inside AgentSession: that record is shared by every tool, and
+    /// a field only WorkBuddy ever fills would show up as a gap in seven others. <paramref name="titles"/> is the
+    /// second switch: with it off the files are still read — "3/7" needs them — and only the step's subject is
+    /// dropped, because that is the part that was written in the chat.
+    /// </summary>
+    internal static Dictionary<string, WorkBuddyProgress> Progress(IReadOnlyList<AgentSession> rows, bool show, bool titles, string? homeDir, bool steps = false)
+    {
+        var progress = new Dictionary<string, WorkBuddyProgress>(StringComparer.Ordinal);
+        if (!show) return progress;
+        foreach (var row in rows)
+        {
+            if (row.Tool != "workbuddy") continue;
+            // the row's id is the prefix the agent itself put there: stripping it is how the folder is named
+            if (!row.Id.StartsWith(WorkBuddySessionPrefix, StringComparison.Ordinal)) continue;
+            // one bad row must not fail the frame: see Changes above
+            try
+            {
+                if (WorkBuddyTasks.For(row.Id[WorkBuddySessionPrefix.Length..], homeDir, titles, steps) is { } p)
+                    progress[row.Id] = p;
+            }
+            catch (Exception) { /* skip this row; every other chat still gets its progress */ }
+        }
+        return progress;
+    }
+
+    /// <summary>The prefix every WorkBuddy row's id carries (see ReadWorkBuddy).</summary>
+    internal const string WorkBuddySessionPrefix = "workbuddy:";
 }

@@ -55,23 +55,119 @@ public sealed partial class QuotaMonitor
             || IPAddress.TryParse(host, out var ip) && IPAddress.IsLoopback(ip);
     }
 
+    internal enum AntigravityCliOutcome { Ok, AuthRequired, Unavailable }
+
+    internal readonly record struct AntigravityCliRead(AntigravityCliOutcome Outcome, QuotaProvider? Provider);
+
+    internal readonly record struct AntigravityUsageRun(bool AuthRequired, ToolProcess.Result? Result);
+
+    private bool _antigravityNeedsSignIn;
+
+    private void ResetAntigravityState()
+    {
+        _antigravity = null;
+        _nextAntigravity = 0;
+        _antigravityCliFailedAt = 0;
+        _antigravityNeedsSignIn = false;
+    }
+
+    /// <summary>
+    /// Lets a manual /api/refresh retry local endpoints right away and clear a 30-minute CLI backoff once at least
+    /// <see cref="AntigravityCliRefreshCooldownMs"/> have passed since the last failed CLI run, so repeated refreshes
+    /// cannot relaunch agy back to back (#861).
+    /// </summary>
+    internal void OnAntigravityManualRefresh(long now)
+    {
+        _nextAntigravity = 0;
+        if (_antigravityCliFailedAt > 0 && now - _antigravityCliFailedAt >= AntigravityCliRefreshCooldownMs)
+            _antigravityCliFailedAt = 0;
+    }
+
     /// <summary>
     /// Refreshes Antigravity quota and plan data by discovering the local language server process and querying its RPC endpoints.
     /// </summary>
     /// <param name="ct">Cancellation token for async operations.</param>
     /// <returns><c>true</c> if quotas were successfully refreshed; otherwise, <c>false</c>.</returns>
-    private async Task<bool> RefreshAntigravity(CancellationToken ct)
+    private Task<bool> RefreshAntigravity(CancellationToken ct) => RefreshAntigravityOnceAsync(
+        () => FindAntigravityEndpoints(),
+        (eps, token) => ReadAntigravityAsync(Http, eps, token, LoopbackTlsHttp),
+        FindAntigravityCli,
+        async (cli, token) => await ReadAntigravityCliOutcomeAsync(cli, token, signedIn: await AntigravitySignedInHereAsync(token)),
+        static () => Environment.TickCount64,
+        ct);
+
+    internal async Task<bool> RefreshAntigravityOnceAsync(
+        Func<IEnumerable<AntigravityEndpoint>> findEndpoints,
+        Func<IEnumerable<AntigravityEndpoint>, CancellationToken, Task<QuotaProvider?>> readEndpoints,
+        Func<string?> findCli,
+        Func<string, CancellationToken, Task<AntigravityCliRead>> readCli,
+        Func<long> clock,
+        CancellationToken ct)
     {
-        var endpoints = FindAntigravityEndpoints().Distinct().Take(8).ToArray();
-        var provider = endpoints.Length > 0 ? await ReadAntigravityAsync(Http, endpoints, ct, LoopbackTlsHttp) : null;
-        var cli = FindAntigravityCli();
-        if (provider is null && cli is not null)
+        if (!IsAntigravityEnabled())
         {
-            try { provider = await ReadAntigravityCliAsync(cli, ct); }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-            catch (Exception ex) when (ex is IOException or TimeoutException or JsonException or System.ComponentModel.Win32Exception)
-            { log.LogDebug("Antigravity CLI quota refresh failed ({Kind})", ex.GetType().Name); }
+            ResetAntigravityState();
+            return false;
         }
+
+        var endpoints = findEndpoints().Distinct().Take(8).ToArray();
+        var provider = endpoints.Length > 0 ? await readEndpoints(endpoints, ct) : null;
+        if (!IsAntigravityEnabled())
+        {
+            ResetAntigravityState();
+            return false;
+        }
+        if (provider is not null)
+        {
+            _antigravity = provider;
+            _antigravityCliFailedAt = 0;
+            _antigravityNeedsSignIn = false;
+            return true;
+        }
+
+        var cli = findCli();
+        if (cli is null)
+        {
+            _antigravityCliFailedAt = 0;
+            _antigravityNeedsSignIn = false;
+        }
+        else if (AntigravityCliDue(_antigravityCliFailedAt, clock()))
+        {
+            AntigravityCliRead cliRead;
+            try
+            {
+                cliRead = await readCli(cli, ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex) when (ex is IOException or TimeoutException or JsonException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
+            {
+                log.LogDebug("Antigravity CLI quota refresh failed ({Kind})", ex.GetType().Name);
+                cliRead = new AntigravityCliRead(AntigravityCliOutcome.Unavailable, null);
+            }
+
+            if (!IsAntigravityEnabled())
+            {
+                ResetAntigravityState();
+                return false;
+            }
+
+            if (cliRead.Outcome == AntigravityCliOutcome.Ok && cliRead.Provider is not null)
+            {
+                _antigravity = cliRead.Provider;
+                _antigravityCliFailedAt = 0;
+                _antigravityNeedsSignIn = false;
+                return true;
+            }
+
+            // a CLI that is not signed in can open Antigravity's sign-in on each run (#861): after a failed read it is
+            // asked again only after AntigravityCliRetryMs, while the app's own server is still read on every refresh
+            _antigravityCliFailedAt = clock();
+            _antigravityNeedsSignIn = cliRead.Outcome == AntigravityCliOutcome.AuthRequired;
+            log.LogInformation(_antigravityNeedsSignIn
+                ? "Antigravity CLI needs sign-in: asked again in 30 minutes"
+                : "Antigravity CLI gave no quota (not signed in?): asked again in 30 minutes");
+        }
+
         if (endpoints.Length == 0 && cli is null)
         {
             _antigravity = _antigravity is { Limits.Count: > 0 } prev
@@ -80,16 +176,25 @@ public sealed partial class QuotaMonitor
             return false;
         }
 
-        if (provider is not null)
-        {
-            _antigravity = provider;
-            return true;
-        }
-        const string error = "Could not read local Antigravity quotas";
+        var error = _antigravityNeedsSignIn
+            ? "Not signed in to Antigravity CLI"
+            : "Could not read local Antigravity quotas";
         _antigravity = _antigravity is { Limits.Count: > 0 } cached
             ? cached with { Error = error } : Fail("antigravity", "Antigravity", error);
         return false;
     }
+
+    /// <summary>When the last CLI read failed (Environment.TickCount64), or 0.</summary>
+    private long _antigravityCliFailedAt;
+
+    /// <summary>How long a failed CLI read waits before the CLI is run again.</summary>
+    internal const long AntigravityCliRetryMs = 30 * 60_000;
+
+    /// <summary>Minimum gap before a manual /api/refresh may retry a failed CLI read.</summary>
+    internal const long AntigravityCliRefreshCooldownMs = 60_000;
+
+    /// <summary>Whether the CLI may run now: never failed, or failed at least <see cref="AntigravityCliRetryMs"/> ago.</summary>
+    internal static bool AntigravityCliDue(long failedAt, long now) => failedAt == 0 || now - failedAt >= AntigravityCliRetryMs;
 
     /// <summary>Finds the CLI on PATH or in a standard per-user installation.</summary>
     private static string? FindAntigravityCli() => ToolProcess.Find("agy") ?? AntigravityCliCandidates(
@@ -107,30 +212,260 @@ public sealed partial class QuotaMonitor
         if (windows && localAppData.Length > 0) yield return Path.Combine(localAppData, "agy", "bin", "agy.exe");
     }
 
+    /// <summary>True when agy printed an interactive sign-in prompt instead of structured JSON output.</summary>
+    internal static bool IsAntigravityAuthPrompt(string? text, bool allowJson = false)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return false;
+        if (!allowJson && text.TrimStart().StartsWith('{')) return false;
+        return text.Contains("Authentication required", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("Please visit the URL to log in", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("Waiting for authentication", StringComparison.OrdinalIgnoreCase)
+            || text.Contains("paste the authorization code", StringComparison.OrdinalIgnoreCase);
+    }
+
     /// <summary>Reads the CLI's structured usage command; older versions must never interpret it as a model prompt.</summary>
     internal static async Task<QuotaProvider?> ReadAntigravityCliAsync(string path, CancellationToken ct,
-        Func<ProcessStartInfo, TimeSpan, CancellationToken, Task<ToolProcess.Result>>? run = null)
+        Func<ProcessStartInfo, TimeSpan, CancellationToken, Task<ToolProcess.Result>>? run = null) =>
+        (await ReadAntigravityCliOutcomeAsync(path, ct, run)).Provider;
+
+    /// <summary>The Windows Credential Manager entry agy keeps its sign-in in (generic credential).</summary>
+    internal const string AntigravityCredentialTarget = "gemini:antigravity";
+
+    /// <summary>
+    /// Whether agy is known to have a sign-in in the system keyring, checked by its presence only, never its secret:
+    /// on Windows, whether Credential Manager holds <see cref="AntigravityCredentialTarget"/> (the secret is freed
+    /// unread); on Linux, whether the Secret Service holds an unlocked item for it (#1049). Null when that can't be told
+    /// (macOS, no such entry, a locked keyring, no <c>gdbus</c>: agy may keep a sign-in in its own files instead), and the
+    /// CLI is then run the cautious way.
+    /// </summary>
+    private static async Task<bool?> AntigravitySignedInHereAsync(CancellationToken ct)
     {
-        run ??= ToolProcess.RunAsync;
+        if (OperatingSystem.IsLinux()) return await AntigravitySecretServiceSignInAsync(ct);
+        if (!OperatingSystem.IsWindows()) return null;
+        try
+        {
+            if (!CredReadW(AntigravityCredentialTarget, 1 /* CRED_TYPE_GENERIC */, 0, out var credential)) return null;
+            CredFree(credential);
+            return true;
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException) { return null; }
+    }
+
+    /// <summary>
+    /// The Secret Service attributes of agy's sign-in: its Windows target <c>gemini:antigravity</c> is the
+    /// <c>service:username</c> form go-keyring writes, which keeps the two as attributes on Linux.
+    /// </summary>
+    internal const string AntigravitySecretServiceQuery = "{'service': 'gemini', 'username': 'antigravity'}";
+
+    /// <summary>
+    /// Asks the Secret Service over D-Bus (<c>gdbus</c>) which items match <see cref="AntigravitySecretServiceQuery"/>.
+    /// <c>SearchItems</c> answers with item paths only, so no secret is read. Only an unlocked item counts: agy run with
+    /// a locked one would ask to unlock the keyring.
+    /// </summary>
+    private static async Task<bool?> AntigravitySecretServiceSignInAsync(CancellationToken ct)
+    {
+        var gdbus = ToolProcess.Find("gdbus");
+        if (gdbus is null) return null;
+        var start = new ProcessStartInfo(gdbus);
+        foreach (var arg in new[] { "call", "--session", "--dest", "org.freedesktop.secrets",
+                     "--object-path", "/org/freedesktop/secrets",
+                     "--method", "org.freedesktop.Secret.Service.SearchItems", AntigravitySecretServiceQuery })
+            start.ArgumentList.Add(arg);
+        try
+        {
+            var result = await ToolProcess.RunAsync(start, TimeSpan.FromSeconds(3), ct, stdin: "");
+            return result.ExitCode == 0 ? UnlockedSecretServiceItem(result.Output) : null;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested) { return null; }
+    }
+
+    /// <summary>
+    /// Reads <c>gdbus</c>'s answer to <c>SearchItems</c>, <c>([objectpath '/…/1'], @ao [])</c>: true when the first
+    /// list (the unlocked items) has one in the <c>login</c> collection, the one agy reads, else null.
+    /// </summary>
+    internal static bool? UnlockedSecretServiceItem(string output)
+    {
+        var text = output.Trim();
+        if (!text.StartsWith('(')) return null;
+        var end = text.IndexOf(']');
+        if (end < 0) return null;
+        return text[..end].Contains("'/org/freedesktop/secrets/collection/login/", StringComparison.Ordinal) ? true : null;
+    }
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool CredReadW(string target, int type, int flags, out IntPtr credential);
+
+    [DllImport("advapi32.dll")]
+    private static extern void CredFree(IntPtr credential);
+
+    /// <summary>
+    /// Reads the CLI's structured usage command and distinguishes an unsigned CLI from transient failures.
+    /// <paramref name="signedIn"/>: whether agy is known to be signed in here (<see cref="AntigravitySignedInHereAsync"/>).
+    /// <list type="bullet">
+    /// <item>false: agy is not run at all, since an unsigned agy opens a browser sign-in on Windows and macOS, whatever
+    /// <c>BROWSER</c> says (#861).</item>
+    /// <item>true: agy runs as it is, with its stored sign-in. Marking the run as a remote SSH session would make it skip
+    /// the system keyring, where that sign-in lives, and ask to sign in again.</item>
+    /// <item>null (unknown): the run is marked as a remote SSH session alongside <c>BROWSER=false</c>, so an unsigned
+    /// agy prints its sign-in prompt instead of opening a browser.</item>
+    /// </list>
+    /// </summary>
+    internal static async Task<AntigravityCliRead> ReadAntigravityCliOutcomeAsync(string path, CancellationToken ct,
+        Func<ProcessStartInfo, TimeSpan, CancellationToken, Task<ToolProcess.Result>>? run = null, bool? signedIn = null)
+    {
+        if (signedIn == false) return new AntigravityCliRead(AntigravityCliOutcome.AuthRequired, null);
         ProcessStartInfo Start(params string[] args)
         {
             var start = new ProcessStartInfo(path);
             foreach (var arg in args) start.ArgumentList.Add(arg);
             start.Environment["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true";
             start.Environment["BROWSER"] = "false";
+            if (signedIn is null)
+            {
+                start.Environment["SSH_CONNECTION"] = "127.0.0.1 1 127.0.0.1 22";
+                start.Environment["SSH_CLIENT"] = "127.0.0.1 1 22";
+            }
+            else
+            {
+                // an agent started from an SSH session would pass its own markers on
+                start.Environment.Remove("SSH_CONNECTION");
+                start.Environment.Remove("SSH_CLIENT");
+                start.Environment.Remove("SSH_TTY");
+            }
             return start;
         }
-        var version = await run(Start("--version"), TimeSpan.FromSeconds(3), ct);
+        var version = run is null
+            ? await ToolProcess.RunAsync(Start("--version"), TimeSpan.FromSeconds(3), ct, stdin: "")
+            : await run(Start("--version"), TimeSpan.FromSeconds(3), ct);
+        if (IsAntigravityAuthPrompt(version.Output) || IsAntigravityAuthPrompt(version.Error, allowJson: true))
+            return new AntigravityCliRead(AntigravityCliOutcome.AuthRequired, null);
         if (version.ExitCode != 0 || !Version.TryParse(version.Output.Trim().TrimStart('v'), out var parsed)
-            || parsed < new Version(1, 1, 11)) return null;
-        var result = await run(Start("-p", "/usage", "--output-format", "json", "--print-timeout", "15s"), TimeSpan.FromSeconds(20), ct);
-        if (result.ExitCode != 0 || result.Output.Length > 1 << 20) return null;
+            || parsed < new Version(1, 1, 11))
+            return new AntigravityCliRead(AntigravityCliOutcome.Unavailable, null);
+
+        var usageStart = Start("-p", "/usage", "--output-format", "json", "--print-timeout", "15s");
+        ToolProcess.Result result;
+        if (run is null)
+        {
+            var usageRun = await RunAntigravityUsageProcessAsync(usageStart, TimeSpan.FromSeconds(20), ct);
+            if (usageRun.AuthRequired || usageRun.Result is null)
+                return new AntigravityCliRead(AntigravityCliOutcome.AuthRequired, null);
+            result = usageRun.Result;
+        }
+        else
+        {
+            result = await run(usageStart, TimeSpan.FromSeconds(20), ct);
+            if (IsAntigravityAuthPrompt(result.Output) || IsAntigravityAuthPrompt(result.Error, allowJson: true))
+                return new AntigravityCliRead(AntigravityCliOutcome.AuthRequired, null);
+        }
+
+        if (result.ExitCode != 0)
+            return new AntigravityCliRead(
+                IsAntigravityAuthPrompt(result.Output, allowJson: true) || IsAntigravityAuthPrompt(result.Error, allowJson: true)
+                    ? AntigravityCliOutcome.AuthRequired
+                    : AntigravityCliOutcome.Unavailable,
+                null);
+        if (result.Output.Length > 1 << 20)
+            return new AntigravityCliRead(AntigravityCliOutcome.Unavailable, null);
         using var doc = JsonDocument.Parse(result.Output);
         if (Str(doc.RootElement, "status") != "SUCCESS" || Str(AntigravityProp(doc.RootElement, "command"), "name") != "usage")
-            return null;
+            return new AntigravityCliRead(
+                Str(doc.RootElement, "status") != "SUCCESS" && IsAntigravityAuthPrompt(result.Output, allowJson: true)
+                    ? AntigravityCliOutcome.AuthRequired
+                    : AntigravityCliOutcome.Unavailable,
+                null);
         var limits = ParseAntigravityLimits(doc.RootElement);
-        return limits.Count == 0 ? null : new QuotaProvider("antigravity", "Antigravity", "Antigravity", limits,
-            null, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), null);
+        return limits.Count == 0
+            ? new AntigravityCliRead(AntigravityCliOutcome.Unavailable, null)
+            : new AntigravityCliRead(AntigravityCliOutcome.Ok, new QuotaProvider("antigravity", "Antigravity", "Antigravity", limits,
+                null, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), null));
+    }
+
+    /// <summary>
+    /// Runs the Antigravity usage command and terminates it immediately if it prints an interactive sign-in prompt,
+    /// instead of stalling the quota loop for the full 20 s timeout while agy waits for a pasted OAuth code.
+    /// </summary>
+    internal static async Task<AntigravityUsageRun> RunAntigravityUsageProcessAsync(ProcessStartInfo start, TimeSpan timeout, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        start.UseShellExecute = false;
+        start.CreateNoWindow = true;
+        start.RedirectStandardInput = start.RedirectStandardOutput = start.RedirectStandardError = true;
+        start.WorkingDirectory = AppPaths.NeutralCwd;
+        using var process = Process.Start(start) ?? throw new IOException("Could not start " + start.FileName);
+        try { process.StandardInput.Close(); }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException) { }
+
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(timeout);
+        using var runCts = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
+        var runToken = runCts.Token;
+        var authDetected = 0;
+
+        var outTask = ReadStreamAsync(process.StandardOutput, maxChars: (1 << 20) + 1, allowJson: false, runToken);
+        var errTask = ReadStreamAsync(process.StandardError, maxChars: 64 * 1024, allowJson: true, runToken);
+        try
+        {
+            await process.WaitForExitAsync(runToken);
+            await Task.WhenAll(outTask, errTask).WaitAsync(runToken);
+            var outText = await outTask;
+            var errText = await errTask;
+            if (Volatile.Read(ref authDetected) != 0
+                || IsAntigravityAuthPrompt(outText)
+                || IsAntigravityAuthPrompt(errText, allowJson: true))
+                return new AntigravityUsageRun(AuthRequired: true, Result: null);
+            return new AntigravityUsageRun(AuthRequired: false, new ToolProcess.Result(process.ExitCode, outText, errText));
+        }
+        catch (OperationCanceledException)
+        {
+            try { if (!process.HasExited) process.Kill(entireProcessTree: true); }
+            catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception or NotSupportedException or AggregateException) { }
+            try { await process.WaitForExitAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5)); }
+            catch (Exception ex) when (ex is OperationCanceledException or TimeoutException or InvalidOperationException or System.ComponentModel.Win32Exception) { }
+            try { await Task.WhenAll(outTask, errTask).WaitAsync(TimeSpan.FromSeconds(5)); }
+            catch (Exception ex) when (ex is OperationCanceledException or TimeoutException or IOException or ObjectDisposedException) { }
+            ct.ThrowIfCancellationRequested();
+            if (Volatile.Read(ref authDetected) != 0
+                || (outTask.IsCompletedSuccessfully && IsAntigravityAuthPrompt(outTask.Result))
+                || (errTask.IsCompletedSuccessfully && IsAntigravityAuthPrompt(errTask.Result, allowJson: true)))
+                return new AntigravityUsageRun(AuthRequired: true, Result: null);
+            throw new TimeoutException(Path.GetFileName(start.FileName) + " timed out");
+        }
+
+        async Task<string> ReadStreamAsync(StreamReader reader, int maxChars, bool allowJson, CancellationToken token)
+        {
+            var sb = new StringBuilder();
+            var buf = new char[4096];
+            var tail = "";
+            bool? isJsonStdout = null;
+            while (true)
+            {
+                int read;
+                try { read = await reader.ReadAsync(buf.AsMemory(), token); }
+                catch (Exception ex) when (ex is OperationCanceledException or IOException or ObjectDisposedException) { break; }
+                if (read <= 0) break;
+                var chunk = new string(buf, 0, read);
+                if (sb.Length < maxChars)
+                    sb.Append(buf, 0, Math.Min(read, maxChars - sb.Length));
+                if (!allowJson && isJsonStdout is null)
+                {
+                    var trimmed = chunk.TrimStart();
+                    if (trimmed.Length > 0) isJsonStdout = trimmed[0] == '{';
+                }
+                if (Volatile.Read(ref authDetected) == 0 && (allowJson || isJsonStdout != true))
+                {
+                    var window = tail + chunk;
+                    if (IsAntigravityAuthPrompt(window, allowJson: true))
+                    {
+                        Interlocked.Exchange(ref authDetected, 1);
+                        try { runCts.Cancel(); } catch (ObjectDisposedException) { }
+                        break;
+                    }
+                    tail = window.Length > 128 ? window[^128..] : window;
+                }
+            }
+            return sb.ToString();
+        }
     }
 
     /// <summary>

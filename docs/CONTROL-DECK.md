@@ -49,8 +49,14 @@ preview data and catalog entries do not replace those checks.
    A binding ID identifies the control; executable paths, arguments and credentials are not sent to the phone.
 3. Use **List device, monitor and MIDI IDs** to identify actual hardware. Discovery of some DDC/CI displays can take
    several seconds; refresh the list after discovery finishes. Unsupported monitor brightness displays as unavailable.
+   On Linux the displays come from KDE Plasma (6.2 or later): the same ones and levels as its own brightness slider,
+   through PowerDevil's `org.kde.ScreenBrightness` and `busctl`. Other desktops list none for now.
 4. Add a template or individual widgets under **Pages**, enable needed control permissions, then Save. Template
    creation does not install external applications or create executable bindings automatically.
+
+Turn on **Show media sources** in the Media remote widget options to put a source picker in its header.
+It shares the standalone **Media sources** selection. Tapping a badge selects a player. Playback continues in its current state. The picker hides for a pinned player or when fewer than two players are available.
+The Control Deck lists only one current player on Linux and macOS, so the picker currently appears only on Windows.
 
 Audio profiles capture endpoint volumes/mutes, per-application volumes/mutes and all Windows default-device roles.
 Application levels match active application names rather than temporary session IDs; closed applications are skipped.
@@ -76,7 +82,9 @@ The music sleep timer fades matching application sessions over its final thirty 
 then restores volume. A manual volume adjustment takes ownership away from the fade. Players without a matching
 application audio session can still be paused; their volume cannot be faded. Soundboard files and radio streams play
 on the computer: Windows plays them itself, Linux and macOS through `ffplay`, `mpv` or `vlc` (whichever is installed;
-the output device setting applies on Windows only). Radio targets are direct HTTP(S) audio streams, or HLS (`.m3u8`)
+the output device setting applies on Windows, and on Linux when `pactl` lists that output: the player gets
+`PULSE_SINK`, plus `--audio-device=pulse/…` for mpv and `--aout=pulse` for VLC; an output that is not there plays on the
+default one). Radio targets are direct HTTP(S) audio streams, or HLS (`.m3u8`)
 manifests on Windows, not playlist webpages.
 
 ## Optional integrations
@@ -85,7 +93,7 @@ manifests on Windows, not playlist webpages.
 |---|---|---|
 | Spotify | Create an app in the Spotify Developer dashboard, save Client ID, click Connect, register the exact loopback redirect address, then follow the sign-in link | PKCE; credentials stored next to config in a private token file. No automatic browser login during polling. Playback depends on Spotify account/API permissions and an active player. No account has been connected during development. |
 | OBS | Enable obs-websocket, configure its URL/password in existing OBS settings and enable control on an OBS widget | Inputs, sources and transitions are discovered; unsupported features remain disabled. OBS control permission applies across OBS widgets. |
-| Application routing | Install [SoundVolumeView](https://www.nirsoft.net/utils/sound_volume_view.html), set its executable path and configure process/output ID bindings | Successful helper exit is shown as **Routing requested**; it is not independent proof that a running application migrated its stream. The helper is not bundled. |
+| Application routing | Windows: install [SoundVolumeView](https://www.nirsoft.net/utils/sound_volume_view.html), set its executable path and configure process/output ID bindings. Linux: nothing to install beyond `pactl`; the target is the application's name or process name (`firefox`, `discord`; a `.exe` suffix is ignored, so a control set up on Windows works) and the output is a sink name from the Output selection list | Windows: successful helper exit is shown as **Routing requested**; it is not independent proof that a running application migrated its stream. The helper is not bundled. Linux: the application's streams playing now are moved with `pactl move-sink-input` and the result is checked per stream; an application that plays nothing reports **Not playing**. Only streams playing now move; the application's next streams use that output when the sound server restores stream targets (WirePlumber's `stream.restore-target`, PulseAudio's `module-stream-restore`), which both do by default. |
 | Virtual mixer | Install/start Voicemeeter and set the path to its matching 64-bit Remote DLL | Measured Strip/Bus gain and toggle values; missing engine/DLL displays unavailable. Third-party binaries are not bundled. |
 | MIDI | Choose an actual output port ID | Wire-order channel message bytes, e.g. `B0 07 {value}`. Values 0–127. Note pads send note-off after 120 ms. SysEx is excluded. |
 | OSC | Configure host:port and address such as `/volume` | Sends the binding's whole-number value as one float argument using network byte order. UDP delivery is not an acknowledgment from the receiving device. |
@@ -114,13 +122,46 @@ configure application/global shortcuts appropriately. Presentation bindings targ
 ## Platforms and connection behavior
 
 The full native audio/session/device, DDC/CI, Windows service/window/display/power, MIDI and loopback
-implementation targets Windows. On Linux/macOS, master volume/media controls remain available, and soundboard/radio
+implementation targets Windows. On Linux with `pactl` (PulseAudio, or PipeWire through pipewire-pulse; the package
+is `pulseaudio-utils` on Debian, Ubuntu and Fedora and `libpulse` on Arch) the audio
+controls work too: every output and microphone with its volume, mute and channel balance, per-application volume
+and mute, and switching the default output and microphone, so the application mixer, application and device
+volume, balance, microphone, push-to-talk, emergency mute, audio profiles and output/input selection widgets work.
+Linux has one default device per direction, so all three Windows roles follow it. Monitor sources and streams a
+module made (the loopbacks of a virtual mixer, a combine sink) are left out; virtual sinks (`module-null-sink`)
+are listed as outputs, so the channels of a virtual mixer such as
+[KORVEX Audio Console](https://github.com/mikicolmena/KORVEX-Audio-Console) (local, MIT) show up as faders. Level meters
+on Linux are off by default: **Show sound levels on Linux** in the Control Deck
+settings turns them on (KDE Plasma shows the captures as microphone use, so it is a choice). They use `parec` (same
+package as `pactl`): while an enabled page holds a widget that draws meters
+(application mixer, application volume, device volume, channel balance, audio levels) and the phone's deck widgets ask
+for levels (the desktop settings page never does), one `parec` per output (the source listed as its monitor) and per
+playing application stream (`--monitor-stream`; a paused one gets 0) reads 8 kHz audio and keeps only the loudest
+sample of the last second, the same linear 0–1 peak Windows reports. Between state requests the meters move with
+`GET /api/controls/levels` (ids and peaks only, allowed over Wi-Fi like the state): the phone asks about ten times a
+second while a widget with meters is on the page on screen and the panel is in front, not on its night screen and not
+dimmed, and backs off after an error. Every phone shares one reading kept for 100 ms; on Linux it reads only the meters
+already running (the last 150 ms), so asking starts nothing. They stop about five seconds after the phone stops
+asking, at once when their output or stream goes away, and at most 32 run; a capture that ends at once is not retried
+for five seconds. Microphones are never read: an output without a listed monitor gets no meter, and the captures carry
+`node.dont-reconnect`, so PipeWire leaves them unlinked rather than moving them to the microphone when their output or
+application goes away. That property is PipeWire's, so meters start only when `pactl info` names a server "on
+PipeWire"; under PulseAudio itself no capture starts and the levels stay at 0. KDE Plasma still lists any monitor capture as "using the microphone" in its tray (as it does for
+other mixers' meters), so the indicator shows PhoneBox while the meters run. Ducking, which waits for signal on a
+microphone, does not start on Linux. On macOS, on Linux without `pactl`, and on Linux
+where `pactl` has not yet reached a sound server (PipeWire without pipewire-pulse), master volume/media controls
+remain available. Once `pactl` has answered, a sound server that stops answering shows the audio widgets as
+unavailable. On Linux/macOS soundboard/radio
 actions use installed `ffplay`, `mpv`, `cvlc`/`vlc` (plus macOS `afplay` for local soundboard files) when found on
 `PATH`. Configured executable tasks, OSC and account integrations are portable when their corresponding programs and
 APIs are available. Do not interpret cross-platform compilation as native feature parity.
 
 Listening is an explicit desktop opt-in and a user-started phone action. It streams default-output loopback PCM to the
-phone, stops when its widget leaves view, and allows at most two listeners. Enabling it does not reroute other apps.
+phone (on Linux the default output's monitor through `parec`, on PipeWire only, as 16-bit stereo; silence is not sent), stops when its widget leaves view, and allows at most two listeners. The agent streams only to a phone that shows a Listen to PC audio widget on an enabled page, and a slow phone gets the newest audio (old packets are dropped) rather than a growing delay. On Linux the opt-in is its own switch (`controls.linuxListening`, off by default), and KDE Plasma's tray shows the capture as microphone use. Enabling it does not reroute other apps.
+On Windows, **Settings › Control Deck › Output to listen to** can pick another playback device, for example a virtual
+cable (VB-Cable's `CABLE Input`) that applications play into, so their sound reaches the phone without the PC's
+speakers. If the chosen output is not there when listening starts, nothing is sent: the agent does not fall back to
+another one. If it goes away while listening, the phone hears silence until listening stops.
 Listening and all control requests retain existing USB/LAN authentication boundaries. Spotify sign-in and private task
 output are not exposed over LAN. Long control POSTs have a thirty-second phone timeout; after a submitted command
 loses its response, the app reports an unknown result rather than retrying a possibly non-idempotent action over Wi-Fi.

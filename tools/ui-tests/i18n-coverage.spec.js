@@ -20,7 +20,7 @@ const DEMO_NAMES = [
   '⌨️ Terminal', '📝 VS Code', '🌐 Browser', '📁 Files', '🎧 Spotify', '💬 Discord', '✂️ Snip',
   '📊 Task Manager', '🔇 Mute', '🌙 Screen Off', '🔒 Lock', '⚙️ Settings',
   // adapter and device names reported by the machine
-  'Intel(R) Ethernet Controller I225-V', 'Intel(R) Wi-Fi 6E AX211 160MHz', 'WireGuard Tunnel',
+  'Intel(R) Ethernet Controller I225-V', 'Intel(R) Wi-Fi 6E AX211 160MHz', 'WireGuard Tunnel', 'Desk speakers',
   'UMIDIGI BISON · connected now over USB · WebView 134',
   'samsung SM-X200 · seen 2 min ago over Wi-Fi · WebView 134',
   '0.9.16 (up to date)',
@@ -150,6 +150,7 @@ test('widget and template catalog entries are available in every interface langu
       for (const o of w.options || []) {
         if (w.type === 'media' && o.key === 'lyrics') continue; // this fork's option, English for now
         if (o.label) wanted.add(o.label);
+        if (o.labelWhen?.label) wanted.add(o.labelWhen.label);
         for (const c of o.choices || []) if (c[1]) wanted.add(c[1]);
       }
     }
@@ -205,8 +206,9 @@ test('settings.html keeps no English literal in a position that reaches the scre
   // the key. Everything else must go through t().
   const LOOKED_UP_BY_TEXT = new Set([
     'an AI session needs me', 'an AI session is working', 'music or video plays', 'an app is running',
-    'an app is in front', 'the microphone is in use', 'the camera is in use', 'a calendar event is on',
-    'OBS is recording or streaming', 'the CPU is busy', 'I am away from the PC', 'it is between',
+    'an app is in front', 'the microphone is in use', 'the camera is in use', 'a calendar event is on', 'a calendar event starts in',
+    'OBS is recording or streaming', 'the CPU is busy', 'the CPU temperature is above',
+    'the phone battery temperature is above', 'I am away from the PC', 'it is between',
     'a pushed value', 'an AI quota is above', 'a GitHub review is requested', 'CI fails on my pull request',
     'a device battery is below', 'the network is slow', 'always (use the days and hours below)',
     'show the page', 'show a notification', 'push a value', 'run a shortcut',

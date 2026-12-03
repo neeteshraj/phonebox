@@ -6,9 +6,9 @@ namespace PhoneBox.Agent;
 /// Sends key combinations and text to the computer for shortcut keys and macros: "ctrl+shift+m", "win+d", "f13",
 /// "playpause"; several combos separated by commas are pressed one after another.
 ///  - Windows: SendInput.
-///  - Linux: xdotool (X11), or wtype then ydotool (Wayland; GNOME needs ydotool), xdotool only when neither is installed.
-///  - macOS: System Events via osascript (needs the Accessibility permission for the agent). The mouse (Trackpad
-///    widget) is Quartz events, see Unix/MacMouse.cs.
+///  - Linux: xdotool (X11), or wtype then ydotool (Wayland; KDE Plasma and GNOME need ydotool), xdotool only when neither is installed.
+///  - macOS: key combinations through System Events via osascript; text and the mouse (Trackpad widget) as Quartz
+///    events in-process, see Unix/MacKeyboard.cs and Unix/MacMouse.cs. All need the Accessibility permission.
 /// </summary>
 public static class KeySender
 {
@@ -323,8 +323,8 @@ public static class KeySender
     }
 
     /// <summary>
-    /// Wayland (or X11 without xdotool): wtype (wlroots, KDE), then ydotool (GNOME, which has neither wtype's protocol
-    /// nor a way for xdotool in). A tool that timed out may have typed already, so nothing runs after it. xdotool runs
+    /// Wayland (or X11 without xdotool): wtype (wlroots), then ydotool (KDE Plasma and GNOME: KWin 6 and Mutter don't
+    /// advertise zwp_virtual_keyboard_manager_v1 to ordinary clients, so wtype fails there, and xdotool has no way in). A tool that timed out may have typed already, so nothing runs after it. xdotool runs
     /// only when neither wtype nor ydotool is installed: on GNOME it exits 0 having typed nothing.
     /// <paramref name="ydotool"/> is null when ydotool can't do this input, <paramref name="ydotoolCannot"/> says why.
     /// </summary>
@@ -405,19 +405,16 @@ public static class KeySender
     }
 
     /// <summary>
-    /// Types the text; false when the tool failed (macOS throws when it refuses). The tool gets time for the whole text
-    /// (xdotool types a character every 8 ms, ydotool 0.1.x every 12 ms) and is killed when <paramref name="ct"/> is cancelled.
+    /// Types the text; false when the tool failed or <paramref name="ct"/> stopped it (macOS throws when it refuses). The
+    /// tool gets time for the whole text (xdotool types a character every 8 ms, ydotool 0.1.x every 12 ms) and is killed
+    /// when <paramref name="ct"/> is cancelled.
     /// </summary>
     public static bool TryTypeText(string text, CancellationToken ct)
     {
         var timeout = TimeSpan.FromMilliseconds(3000 + 20L * text.Length);
         ToolRun Run(string tool, params string[] args) => RunTool(tool, args, timeout, ct).Run;
-        if (OperatingSystem.IsMacOS())
-        {
-            if (Run("osascript", "-e", $"tell application \"System Events\" to keystroke \"{text.Replace("\\", "\\\\").Replace("\"", "\\\"")}\"") != ToolRun.Ok)
-                throw new InvalidOperationException(AccessibilityHint);
-            return true;
-        }
+        // Quartz events carrying the text itself: independent of the keyboard layout, and no helper process (#706)
+        if (OperatingSystem.IsMacOS()) return MacKeyboard.TypeText(text, ct);
         if (!OnWayland() && FindTool("xdotool") is not null) return Run("xdotool", "type", "--delay", "8", "--", text) == ToolRun.Ok;
         var lf = text.Replace("\r\n", "\n"); // clipboard text can have Windows line endings, and ydotool can't type \r
         return RunOnWayland(() => Run("wtype", "--", text), YdotoolCanType(lf) ? () => Run("ydotool", "type", "--", lf) : null,
@@ -492,25 +489,76 @@ public static class KeySender
     {
         lock (UnixSendLock)
         {
-            FlushUnixMove();
+            // as with xdotool before: a pending move that failed does not stop the action after it (a click or a release
+            // must never be lost, or a button stays held, and a scroll's second axis must still go); the action reports
+            // its own failure, and the next move tries again
+            try { FlushUnixMove(); }
+            catch (InvalidOperationException) { }
             UnixMouse(args);
         }
     }
 
+    /// <summary>
+    /// Runs one mouse action, given in xdotool's words. X11: xdotool. Wayland (KDE Plasma, GNOME, wlroots): xdotool
+    /// reaches only XWayland windows, so the action goes through ydotool (uinput, with its ydotoold service), the tool
+    /// that already sends keys there; X11 without xdotool uses ydotool too when it is installed.
+    /// </summary>
     private static void UnixMouse(params string[] args)
     {
-        var xdotool = Sh.Which("xdotool");
-        if (xdotool is null)
-            throw new InvalidOperationException("controlling the mouse needs xdotool (X11)");
-        var psi = new System.Diagnostics.ProcessStartInfo(xdotool);
-        foreach (var a in args) psi.ArgumentList.Add(a);
-        try
+        string tool;
+        string[] toolArgs;
+        if (!OnWayland() && FindTool("xdotool") is not null) (tool, toolArgs) = ("xdotool", args);
+        else if (FindTool("ydotool") is not null && YdotoolMouse(args) is { } y)
         {
-            ToolProcess.RunAsync(psi, TimeSpan.FromSeconds(2), CancellationToken.None).GetAwaiter().GetResult();
+            // 0.1.x can't hold a button or turn the wheel: the trackpad needs 1.x (Ubuntu 26.04, Debian 13, Fedora, Arch)
+            if (!YdotoolMouseUsable()) throw new InvalidOperationException("the Trackpad needs ydotool 1.x and its ydotoold service (0.1.x can't drag or scroll)");
+            (tool, toolArgs) = ("ydotool", y);
         }
-        catch (Exception ex)
+        else throw new InvalidOperationException(OnWayland()
+            ? "controlling the mouse on Wayland needs ydotool 1.x and its ydotoold service"
+            : "controlling the mouse needs xdotool (X11) or ydotool");
+        var (run, output) = RunTool(tool, toolArgs, TimeSpan.FromSeconds(2), CancellationToken.None);
+        if (run != ToolRun.Ok)
+            throw new InvalidOperationException($"{tool} failed" + (output.Trim() is { Length: > 0 } o ? ": " + o.Split('\n')[0] : ""));
+    }
+
+    /// <summary>ydotool 1.x, whose click takes button codes (0xC0) and has --next-delay; 0.1.x's click takes 1, 2, 3.
+    /// Only a yes is kept, like <see cref="YdotoolOk"/>.</summary>
+    internal static bool YdotoolMouseOk;
+
+    private static bool YdotoolMouseUsable()
+    {
+        if (YdotoolMouseOk) return true;
+        var (_, help) = RunTool("ydotool", ["click", "--help"], TimeSpan.FromSeconds(3), CancellationToken.None);
+        return YdotoolMouseOk = help.Contains("--next-delay") || help.Contains("0xC0");
+    }
+
+    /// <summary>
+    /// An xdotool mouse action in ydotool 1.0's words (relative moves, a wheel moved by notches, buttons as codes:
+    /// 0xC0 left click, 0xC1 right click, 0x40 / 0x80 left down / up). Wheel: xdotool's buttons 4 and 5 are up and down,
+    /// 6 and 7 left and right; uinput's REL_WHEEL is positive up and REL_HWHEEL positive right. Null for anything else.
+    /// </summary>
+    internal static string[]? YdotoolMouse(string[] xdotool)
+    {
+        switch (xdotool)
         {
-            throw new InvalidOperationException("xdotool failed: " + ex.Message, ex);
+            case ["mousemove_relative", "--", var dx, var dy]: return ["mousemove", "--", dx, dy];
+            case ["click", "1"]: return ["click", "0xC0"];
+            case ["click", "3"]: return ["click", "0xC1"];
+            case ["mousedown", "1"]: return ["click", "0x40"];
+            case ["mouseup", "1"]: return ["click", "0x80"];
+            case ["click", "--repeat", var n, var button] when int.TryParse(n, out var notches) && notches > 0:
+                var up = notches.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                var down = (-notches).ToString(System.Globalization.CultureInfo.InvariantCulture);
+                return button switch
+                {
+                    "4" => ["mousemove", "--wheel", "--", "0", up],
+                    "5" => ["mousemove", "--wheel", "--", "0", down],
+                    "7" => ["mousemove", "--wheel", "--", up, "0"],
+                    "6" => ["mousemove", "--wheel", "--", down, "0"],
+                    _ => null,
+                };
+            default: return null;
         }
     }
 

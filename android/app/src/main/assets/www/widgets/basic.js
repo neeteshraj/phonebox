@@ -1,8 +1,11 @@
-import { bridge, runListeners, sessionRuns, monogramColor, sheetDrag, $, API, D, LEVEL_COLOR, LOCALE, mediaHtml, METRICS, PANEL_HEADERS, PREVIEW, Q_STYLE, S_ORDER, ago, api, averageColor, buildLayout, buzz, cfg, cfgVersion, chart, color, cssVar, currentProcessesSort, emit, fillIcon, fmtClock, fmtDur, fmtHM, fmtMem, fmtReset, fmtTime, fmtValue, gotoProcesses, gpuMem, gpusOf, h, en, haptic, hasProcessesPage, hist, hour12, icon, keyButton, levelOf, media, metricText, online, openSheet, paceInfo, pad, prRow, pushView, quotaProviders, r1, rateStr, registerProcessesSorter, renderStatus, ringSvg, setArtColor, configMark, configReadSince, localWriteStored, setMediaState, setVolDragging, shortDur, shortGpu, store, t, tick, toast, volDragging, wxBlock, wxDeg, wxIcon, chime, clockPeriod, setKeyFace, labelled, emo, rich, tp, tpv, quotaText, pages, curPage, gotoPageRef } from '../main.js';
+import { bridge, runListeners, sessionRuns, monogramColor, sheetDrag, $, API, D, LEVEL_COLOR, LOCALE, mediaHtml, METRICS, PANEL_HEADERS, PREVIEW, Q_STYLE, S_ORDER, ago, api, averageColor, buildLayout, buzz, cfg, cfgVersion, chart, color, cssVar, currentProcessesSort, emit, fillIcon, fmtClock, fmtDur, fmtHM, fmtMem, fmtReset, fmtTime, fmtValue, gotoProcesses, gpuMem, gpusOf, h, en, haptic, hasProcessesPage, hist, hour12, icon, keyButton, levelOf, media, metricText, online, openSheet, paceInfo, pad, prRow, pushView, quotaProviders, r1, rateStr, registerProcessesSorter, renderStatus, ringSvg, setArtColor, configMark, configReadSince, localWriteStored, setMediaState, setVolDragging, shortDur, shortGpu, store, t, tick, toast, volDragging, wxBlock, wxDeg, wxIcon, chime, clockPeriod, setKeyFace, labelled, emo, rich, tp, tpv, quotaText, pages, curPage, gotoPageRef, alarmWake, isWorkBuddyApproval, approvals, lightOf, phoneMediaArt, phoneMediaControl, phoneAudio, phoneMute, phoneVolume, setMediaChoice, swapOn, swapPhone, agentClock, whiteChartDash, mediaPosMs, quotaWanted, swapGb, providersFor } from '../main.js';
 import { W } from '../registry.js';
 import { dictateInto, stopDictation } from './dictate.js';
 import { lyricsFor, lineAt } from './lyrics.js';
+import { weekStartDay } from './time.js';
 import { invalidateDeckState } from './controls.js';
+import { parseWidgets } from './stack.js';
+import { every } from './helpers.js';
 
 /** The chance of rain under a forecast cell, from 20 % up, with a drop glyph. */
 function rainEl(rain) { const e = h('span', 'fc-r'); if (rain >= 20) e.innerHTML = `<svg class="drop" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3s6 6.6 6 11a6 6 0 0 1-12 0c0-4.4 6-11 6-11z" fill="currentColor"/></svg>${rain}%`; return e; }
@@ -58,8 +61,8 @@ W.clock = {
 
 W.weather = {
   needs: ['weather'],
-  create(box) {
-    const wx = wxBlock();
+  create(box, { o }) {
+    const wx = wxBlock({ humidity: o.humidity === true });
     box.append(wx);
     return { update: () => wx.update() };
   },
@@ -245,6 +248,52 @@ function sessionChat(s, panel, { newIn = null } = {}) {
   // fetch the last run in case it happened while the sheet was closed
   if (!s.id.startsWith('new:')) api('/sessions/run?id=' + encodeURIComponent(s.id)).then((r) => { if (r && r.sessionId === s.id) { run = r; sessionRuns.set(s.id, r); draw(); } }).catch(() => {});
   return [thread, hint, h('div', 'chat-compose', mic, input, send)];
+}
+
+// A press on a slider that becomes a drag only once it has been held still for about 300 ms (#881): a quick sideways swipe
+// that starts on the slider turns the page instead of seeking or changing the volume (the element lets the browser pan,
+// so the pager scrolls and the press ends in a pointercancel). A mouse drags at once. A tap that does not move counts as
+// a press at that point. Once armed, the drag keeps the finger: the page does not scroll under it.
+const HOLD_MS = 300, HOLD_SLOP = 8;
+function holdDrag(el, { start, move, end, cancel }) {
+  let p = null; // { id, x, y, armed, timer } while pressed
+  const drop = () => { if (p) clearTimeout(p.timer); p = null; };
+  const arm = () => {
+    if (!p || p.armed) return;
+    if (!el.isConnected) { drop(); return; } // the layout was rebuilt under the finger: this slider is gone
+    if (start(p.x) === false) { drop(); return; }
+    p.armed = true;
+    haptic();
+    try { el.setPointerCapture(p.id); } catch (_) {}
+  };
+  el.addEventListener('pointerdown', (e) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    if (p?.armed) return; // a second finger leaves the first one's drag alone
+    drop();
+    p = { id: e.pointerId, x: e.clientX, y: e.clientY, armed: false, timer: 0 };
+    if (e.pointerType === 'mouse') arm(); else p.timer = setTimeout(arm, HOLD_MS);
+  });
+  el.addEventListener('pointermove', (e) => {
+    if (!p || e.pointerId !== p.id) return;
+    if (p.armed) { move(e.clientX); return; }
+    if (Math.abs(e.clientX - p.x) > HOLD_SLOP || Math.abs(e.clientY - p.y) > HOLD_SLOP) drop(); // a swipe: the page takes it
+  });
+  el.addEventListener('pointerup', (e) => {
+    if (!p || e.pointerId !== p.id) return;
+    const { armed, x } = p;
+    drop();
+    if (armed) end();
+    else if (start(x) !== false) end(); // a tap
+  });
+  el.addEventListener('pointercancel', (e) => {
+    if (!p || e.pointerId !== p.id) return;
+    const { armed } = p;
+    drop();
+    if (armed) cancel();
+  });
+  el.addEventListener('lostpointercapture', (e) => { if (p?.armed && e.pointerId === p.id) { drop(); cancel(); } });
+  el.addEventListener('touchmove', (e) => { if (p?.armed && e.cancelable) e.preventDefault(); }, { passive: false });
+  return drop; // for destroy(): a press still waiting to arm must not arm on a slider that is gone
 }
 
 W.media = {
@@ -502,18 +551,23 @@ W.gauge = {
     box.append(dial, h('div', 'g-label', tp(m.label)), sub);
     dial.append(pct);
     if (o.metric === 'cpu' || o.metric === 'ram') bindProcessLink(box, o.metric === 'cpu' ? 'cpu' : 'mem');
-    let svg = null;
+    let svg = null, ring = '';
     return {
       update() {
         const s = D.state;
         if (!s) return;
         const raw = m.pct ? m.pct(s) : m.val(s);
         const p = raw == null ? 0 : (raw / (m.pct ? 100 : m.max(s))) * 100;
-        const warn = m.hot ? (raw > m.hot[1] ? '#ef4444' : raw > m.hot[0] ? '#f59e0b' : '') : (p >= 95 ? '#ef4444' : p >= 85 ? '#f59e0b' : '');
+        const warn = m.hot ? (raw > m.hot[1] ? 'var(--err)' : raw > m.hot[0] ? 'var(--warn)' : '') : (p >= 95 ? 'var(--err)' : p >= 85 ? 'var(--warn)' : '');
         dial.style.setProperty('--qc', warn || 'var(--q)');
-        if (svg) svg.remove();
-        dial.insertAdjacentHTML('afterbegin', ringSvg(p));
-        svg = dial.firstElementChild;
+        // the ring is rebuilt only when it changes: a state frame arrives every second, and most leave it as it was
+        const next = ringSvg(p);
+        if (next !== ring) {
+          if (svg) svg.remove();
+          dial.insertAdjacentHTML('afterbegin', next);
+          svg = dial.firstElementChild;
+          ring = next;
+        }
         const [v, u] = metricText(m, s);
         pct.replaceChildren(v, h('small', null, u));
         sub.replaceChildren(h('bdi', null, m.sub?.(s) || ''));
@@ -885,7 +939,8 @@ W.sessions = {
     const short = (n) => n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? Math.round(n / 1e3) + 'k' : String(n);
     const TOOL = { claude: 'Claude Code', codex: 'Codex', cursor: 'Cursor', grok: 'Grok', opencode: 'OpenCode', antigravity: 'Antigravity' };
     const RECENT = 10 * 60_000; // a session that finished this recently still counts as active
-    const active = (s) => s.status !== 'idle' || Date.now() - s.since < RECENT;
+    // at work (or waiting on you) now, or finished a moment ago; WorkBuddy's finished / stopped / failed rows are done
+    const active = (s) => ['busy', 'waiting', 'shell'].includes(s.status) || Date.now() - s.since < RECENT;
     const modelName = (m) => {
       const x = /^claude-(\w+)-(\d+)-(\d+)/.exec(m || '');
       return x ? x[1][0].toUpperCase() + x[1].slice(1) + ' ' + x[2] + '.' + x[3] : m || '';
@@ -1064,6 +1119,125 @@ W.sessions = {
         loadUsage();
         if (kind === 'tick' && !box.isConnected) return;
         draw();
+      },
+    };
+  },
+};
+
+// A poll gap this long can hide a request ending and its id being reused: the widget must not carry the old
+// request's timer across it. The fast poll is 5 s while requests are in flight, so three missed polls is a gap.
+const LLAMA_POLL_GAP_MS = 15_000;
+// The agent measures each request's elapsed time live, so between two polls the local count and the server's value
+// differ only by the request's latency. A larger difference means the id now belongs to another request.
+const LLAMA_DRIFT_MS = 2_000;
+
+W['llama-swap'] = {
+  needs: ['llamaswap', 'tick'],
+  create(box) {
+    const tok = (n) => n == null ? '—' : n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(1) + 'k' : String(n);
+    box.style.setProperty('--c', '#7d9c85');
+    // head: name + version, the status dot pulses while requests are in flight (beat-2 from main.js, not a CSS animation)
+    const dot = h('span', 'ls-dot');
+    const sum = h('span', 'w-sum', dot);
+    const head = h('div', 'w-head', h('span', 's-label', 'llama-swap'), sum);
+    const models = h('div', 'ls-models');
+    const heroN = h('b', null, '0');
+    const heroT = h('span', 'ls-hero-t');
+    const hero = h('div', 'ls-hero', h('span', 't-label', tp('In flight')), h('span', 'ls-hero-n', heroN, heroT));
+    const flight = h('div', 'ls-reqs');
+    // when each in-flight request first appeared, so the seconds grow between polls; seeded by the server's elapsed
+    const seen = new Map();
+    // the server's elapsed for each id at the last poll: the same id reappearing with a lower value is a request
+    // that the router renumbered after a restart, not the one the local seed belongs to
+    const prevEl = new Map();
+    let lastData = null; // last rendered data object: a tick with the same data only updates the seconds labels
+    let lastDataAt = 0; // when that data arrived, to notice a poll gap the phone did not observe
+    let flightRefs = []; // the seconds span of each request row, so a tick advances them without a re-render
+    const row = (k, v) => h('div', 'ls-stat', h('span', 'ls-k', k), h('span', 'ls-v', v));
+    const stats = h('div', 'ls-stats');
+    const spd = h('span', null, '—'), last = h('span', null, '—');
+    const foot = h('div', 'ls-foot',
+      h('div', 'ls-mini ls-spd', h('span', 'ls-k', tp('Speed')), spd),
+      h('div', 'ls-mini', h('span', 'ls-k', tp('Last request')), last));
+    // The today numbers and the speed are pinned to the bottom of the card: when the queue grows, the scrolling
+    // middle (the models, the in-flight rows) is what gives way, never what the glance is for
+    stats.style.display = 'none';
+    foot.style.display = 'none';
+    const list = h('div', 'ls-list', models, hero, flight);
+    box.append(head, list, stats, foot);
+    return {
+      needs: W['llama-swap'].needs,
+      update() {
+        const d = D.llamaswap;
+        // A card that is not connected must not keep an in-flight display: a pulsing dot would keep the beat
+        // timer drawing, and the version label would stay stale.
+        const reset = () => { seen.clear(); prevEl.clear(); lastData = null; lastDataAt = 0; sum.replaceChildren(dot); dot.className = 'ls-dot'; flightRefs = []; flight.replaceChildren(); flight.style.display = 'none'; stats.style.display = 'none'; foot.style.display = 'none'; };
+        if (!d) { list.replaceChildren(h('div', 'empty', t('w.loading'))); reset(); return; }
+        if (d.configured === false) { list.replaceChildren(h('div', 'empty', tp('Set the server address in Settings › General › llama-swap.'))); reset(); return; }
+        if (!d.connected) { // error: the address is set but the server is down. No error: the first refresh has not finished yet.
+          list.replaceChildren(h('div', 'empty', d.error ? tp('llama-swap is offline.') : t('w.loading'))); reset(); return;
+        }
+        if (list.firstChild !== models) list.replaceChildren(models, hero, flight);
+        if (d === lastData) { // the data did not change: only the seconds of the in-flight requests move
+          const n = performance.now(); let o = 0;
+          for (const t0 of seen.values()) o = Math.max(o, n - t0);
+          heroT.textContent = seen.size ? Math.floor(o / 1000) + 's' : '';
+          for (const q of flightRefs) q.t.textContent = Math.floor((n - seen.get(q.id)) / 1000) + 's';
+          return;
+        }
+        // elapsed times run on the monotonic clock: a phone clock set back between polls must not show -5s
+        const now = performance.now();
+        // A gap since the last poll can contain a request ending and another reusing its id: the old local
+        // start belongs to a request the widget no longer saw, so the new one is seeded from its own elapsed.
+        if (lastDataAt && now - lastDataAt > LLAMA_POLL_GAP_MS) { seen.clear(); prevEl.clear(); }
+        lastDataAt = now;
+        lastData = d;
+        const n = d.inflight || 0;
+        sum.replaceChildren(dot, d.version || '');
+        dot.className = 'ls-dot' + (n ? ' on' : '');
+        heroN.textContent = String(n);
+        // the seconds are how long the oldest request in flight has been going
+        const reqs = d.inflightRequests || [];
+        for (const r of reqs) {
+          if (!r.id) continue;
+          const el = typeof r.elapsedMs === 'number' ? r.elapsedMs : 0;
+          // the router renumbers its ids from 1 on a restart: for one request the server's elapsed only grows,
+          // so the same id with a lower value than the last poll is a renumbered id - re-seed it
+          const prev = prevEl.get(r.id);
+          // ... and an id whose local count has drifted from the server's elapsed by more than latency can explain
+          // is another request too (a restart between two polls can bring the same id back with a larger value)
+          const drift = prev === undefined ? 0 : Math.abs((now - seen.get(r.id)) - el);
+          if (prev === undefined || el < prev || drift > LLAMA_DRIFT_MS) seen.set(r.id, now - el);
+          prevEl.set(r.id, el);
+        }
+        for (const id of [...seen.keys()]) if (!reqs.some(r => r.id === id)) { seen.delete(id); prevEl.delete(id); }
+        let oldest = 0;
+        for (const t0 of seen.values()) oldest = Math.max(oldest, now - t0);
+        heroT.textContent = seen.size ? Math.floor(oldest / 1000) + 's' : '';
+        // one row per in-flight request, oldest first: its model and its own seconds. Three rows at most - the card
+        // has a floor, and the hero number is the one that tells the truth
+        const ordered = reqs.filter(r => r.id).sort((a, b) => (b.elapsedMs || 0) - (a.elapsedMs || 0));
+        flightRefs = [];
+        const rows = ordered.slice(0, 3).map((r) => {
+          const s = h('span', 'ls-rs', Math.floor((now - seen.get(r.id)) / 1000) + 's');
+          flightRefs.push({ id: r.id, t: s });
+          return h('div', 'ls-req', h('span', 'ls-rm', r.model || r.id), s);
+        });
+        if (ordered.length > 3) rows.push(h('div', 'ls-more', '+' + (ordered.length - 3)));
+        flight.replaceChildren(...rows);
+        flight.style.display = rows.length ? '' : 'none';
+        const ms = d.loadedModels || [];
+        models.style.display = ms.length ? '' : 'none';
+        models.replaceChildren(...ms.map((m) => h('div', 'ls-model', m)));
+        // today's numbers come from the router's day range, so they are exact totals, not a lower bound
+        const tv = (v) => v == null ? '—' : tok(v);
+        stats.style.display = '';
+        foot.style.display = '';
+        stats.replaceChildren(
+          row(tp('Today'), `${d.todayRequests == null ? '—' : d.todayRequests} · ${tpv('{a} in / {b} out', { a: tv(d.todayInputTokens), b: tv(d.todayOutputTokens) })}`));
+        spd.textContent = d.genTps != null ? d.genTps.toFixed(1) + ' tok/s' : '—';
+        const at = d.lastRequestAt ? Date.parse(d.lastRequestAt) : NaN;
+        last.textContent = !d.lastRequestAt || Number.isNaN(at) ? '—' : ago(at); // the shared helper: every language orders the duration and the word as it wants
       },
     };
   },
@@ -1363,7 +1537,7 @@ W.worldclock = {
           const [hm, ap] = fmtClock(+p.hour % 24, +p.minute).split(' ');
           it.t.replaceChildren(hm, ap ? h('span', 'wc-ap', ' ' + ap) : '');
           const zoneUtc = Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour, +p.minute);
-          const diffH = Math.round((zoneUtc - localUtc) / 360000) / 10;
+          const diffH = (zoneUtc - localUtc) / 3600000;
           const dayDiff = Math.round((Date.UTC(+p.year, +p.month - 1, +p.day) - Date.UTC(now.getFullYear(), now.getMonth(), now.getDate())) / 86400000);
           const day = dayDiff > 0 ? t('time.tomorrow') : dayDiff < 0 ? t('time.yesterday') : t('time.today');
           it.s.textContent = diffH === 0 ? day : `${day}, ${diffH > 0 ? '+' : '−'}${Math.abs(diffH)}h`;
@@ -1373,38 +1547,73 @@ W.worldclock = {
   },
 };
 
+// How long a month other than the current one stays on screen without a touch before the widget goes back to today
+const CAL_BROWSE_MS = 60_000;
+
 W.calendar = {
   needs: ['tick'],
   create(box) {
-    let shown = '';
-    return {
+    let shown = '', offset = 0, back = 0;
+    // ‹ and › show the previous and next months; tapping the month's name, or a minute without a touch, comes back
+    const browse = (to) => {
+      haptic();
+      offset = to;
+      clearTimeout(back);
+      if (offset) back = setTimeout(() => { offset = 0; self.update(); }, CAL_BROWSE_MS);
+      self.update();
+    };
+    const self = {
       update() {
         const now = new Date();
-        const key = now.toDateString();
+        const firstDay = weekStartDay();
+        const key = now.toDateString() + '/' + firstDay + '/' + offset;
         if (key === shown) return;
         shown = key;
-        const y = now.getFullYear(), m = now.getMonth();
+        const month = new Date(now.getFullYear(), now.getMonth() + offset, 1);
+        const y = month.getFullYear(), m = month.getMonth();
         const first = new Date(y, m, 1), days = new Date(y, m + 1, 0).getDate();
-        const lead = (first.getDay() + 6) % 7; // Monday first
+        const lead = (first.getDay() - firstDay + 7) % 7;
         const weekday = new Intl.DateTimeFormat(LOCALE, { weekday: 'narrow' });
-        const cells = Array.from({ length: 7 }, (_, i) =>
-          h('span', 'cal-h' + (i > 4 ? ' we' : ''), weekday.format(new Date(2024, 0, i + 1)))); // Monday, Jan 1
+        const weekend = (day) => day === 0 || day === 6;
+        const cells = Array.from({ length: 7 }, (_, i) => {
+          const day = (firstDay + i) % 7;
+          return h('span', 'cal-h' + (weekend(day) ? ' we' : ''), weekday.format(new Date(2024, 0, 7 + day)));
+        });
         const prevDays = new Date(y, m, 0).getDate();
         for (let i = 0; i < lead; i++) cells.push(h('span', 'cal-d out', prevDays - lead + 1 + i));
         for (let d = 1; d <= days; d++) {
-          const wd = (lead + d - 1) % 7;
-          cells.push(h('span', 'cal-d' + (d === now.getDate() ? ' today' : '') + (wd > 4 ? ' we' : ''), d));
+          const wd = (first.getDay() + d - 1) % 7;
+          cells.push(h('span', 'cal-d' + (!offset && d === now.getDate() ? ' today' : '') + (weekend(wd) ? ' we' : ''), d));
         }
         const total = Math.ceil(cells.length / 7) * 7;
         for (let d = 1; cells.length < total; d++) cells.push(h('span', 'cal-d out', d));
         const grid = h('div', 'cal', cells);
         grid.style.gridTemplateRows = `auto repeat(${total / 7 - 1}, 1fr)`;
-        box.replaceChildren(h('div', 'w-title', now.toLocaleDateString(LOCALE, { month: 'long', year: 'numeric' }),
-          h('span', 'w-sub', tp('Week ') + isoWeek(now))), grid);
+        const prev = h('button', 'cal-nav', '‹'), next = h('button', 'cal-nav', '›');
+        // each arrow is named by the month it shows, which Intl words in every language
+        const monthName = (d) => new Date(y, m + d, 1).toLocaleDateString(LOCALE, { month: 'long', year: 'numeric' });
+        prev.setAttribute('aria-label', monthName(-1));
+        next.setAttribute('aria-label', monthName(1));
+        const name = h('span', 'cal-month' + (offset ? ' away' : ''), month.toLocaleDateString(LOCALE, { month: 'long', year: 'numeric' }));
+        prev.addEventListener('click', (e) => { e.stopPropagation(); browse(offset - 1); });
+        next.addEventListener('click', (e) => { e.stopPropagation(); browse(offset + 1); });
+        name.addEventListener('click', (e) => { if (offset) { e.stopPropagation(); browse(0); } });
+        box.replaceChildren(h('div', 'w-title', prev, name, next,
+          h('span', 'w-sub', tp('Week ') + weekNumber(now, firstDay))), grid);
       },
+      destroy() { clearTimeout(back); },
     };
+    return self;
   },
 };
+
+function weekNumber(d, firstDay) {
+  if (firstDay === 1) return isoWeek(d);
+  const start = Date.UTC(d.getFullYear(), 0, 1);
+  const leadingDays = (new Date(start).getUTCDay() - firstDay + 7) % 7;
+  const elapsed = (Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) - start) / 86400000;
+  return 1 + Math.floor((elapsed + leadingDays) / 7);
+}
 
 export function isoWeek(d) {
   const t = new Date(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()));
@@ -1431,6 +1640,56 @@ export function parsePomodoro(text) {
     if (steps.length > 48) return { steps: null, bad: 'more than 48 steps' };
   }
   return { steps: steps.length ? steps : null, bad: null };
+}
+
+// ---------------------------------------------------------------- focus history (#350)
+// Finished Pomodoro focus minutes per local day, shared by every timer on the panel and shown by the Focus history
+// widget. Kept only while that widget is on the panel, and only for the last seven days.
+const FOCUS_KEY = 'focus-history';
+const dayKey = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+/** The last seven days, oldest first, today last (at noon, so a daylight-saving change can't skip or repeat a day). */
+function lastWeek() {
+  const noon = new Date(); noon.setHours(12, 0, 0, 0);
+  return Array.from({ length: 7 }, (_, i) => { const d = new Date(noon); d.setDate(noon.getDate() - 6 + i); return d; });
+}
+/** A Focus history widget the panel shows: on a page that is on, on its own or as a card of a Smart Stack that is on. */
+function focusHistoryShown() {
+  return (cfg.pages || []).some((p) => p.enabled !== false && (p.widgets || []).some((w) => w.type === 'focushistory'
+    || (w.type === 'stack' && parseWidgets(w.options?.widgets).some((c) => c.type === 'focushistory'))));
+}
+/** The stored minutes of the last seven days only; days before them are dropped from storage too. */
+function focusWeek() {
+  const keep = new Set(lastWeek().map(dayKey)), old = store.get(FOCUS_KEY, null), hist = {};
+  if (!old || typeof old !== 'object') return hist;
+  for (const [k, v] of Object.entries(old)) if (keep.has(k)) hist[k] = +v || 0;
+  if (Object.keys(hist).length !== Object.keys(old).length) store.set(FOCUS_KEY, hist);
+  return hist;
+}
+/** Adds a finished focus step to the day it ended, by the phone's clock. */
+function addFocusMinutes(endedAt, minutes) {
+  const hist = focusWeek(), k = dayKey(new Date(endedAt));
+  if (!new Set(lastWeek().map(dayKey)).has(k)) return;
+  hist[k] = (hist[k] || 0) + minutes;
+  store.set(FOCUS_KEY, hist);
+}
+
+/**
+ * The timers of the Pomodoro widgets, one per sequence (#741): widgets with the same sequence share one timer, so
+ * starting, pausing, restarting or skipping on one page does the same on the others. owners counts the widgets on it.
+ */
+const POMO = new Map();
+/**
+ * Focus minutes of the focus steps that are running or paused, not yet in the history: the Focus history shows them as
+ * they go, and they drop out again when the step is restarted or skipped (#741).
+ */
+function liveFocusMinutes(now = Date.now()) {
+  let ms = 0;
+  for (const { st } of POMO.values()) {
+    if (st.phase !== 'focus' || !(st.stepMs > 0)) continue;
+    const left = st.endsAt ? Math.max(0, st.endsAt - now) : +st.left || 0;
+    ms += Math.min(st.stepMs, Math.max(0, st.stepMs - left));
+  }
+  return ms / 60_000;
 }
 
 W.pomodoro = {
@@ -1463,22 +1722,39 @@ W.pomodoro = {
       st.sig = sig;
     } else if (st.sig !== sig) {
       // the sequence was changed in the settings: start it from the beginning
-      Object.assign(st, { step: 0, round: 0, endsAt: null, left: plan[0].ms, sig });
+      // saved: 0, so a reset state never replaces a timer that already runs this sequence on another widget
+      Object.assign(st, { step: 0, round: 0, endsAt: null, left: plan[0].ms, sig, saved: 0 });
     }
     if (!(st.step >= 0 && st.step < plan.length)) st.step = 0;
     if (st.day !== today) { st.count = 0; st.day = today; }
-    const save = () => { st.phase = plan[st.step].kind; store.set(key, st); };
-    save();
+    // one timer per sequence: the first widget brings its state; after a reload the state saved last wins
+    let shared = POMO.get(sig);
+    if (!shared) POMO.set(sig, shared = { st, owners: 0 });
+    else if ((st.saved || 0) > (shared.st.saved || 0)) Object.assign(shared.st, st);
+    shared.owners++;
+    st = shared.st;
+    const save = (changed = true) => {
+      st.phase = plan[st.step].kind;
+      st.stepMs = plan[st.step].ms;
+      if (changed) st.saved = Date.now();
+      store.set(key, st);
+    };
+    save(false);
     const dial = h('div', 'g-dial'), time = h('div', 'g-val'), phase = h('div', 'g-label'), count = h('div', 'g-sub');
     const play = labelled(h('button', 'pb main', icon('play')), t('w.a.start')), reset = labelled(h('button', 'pb', icon('rotate-ccw')), t('w.a.restart')), skip = labelled(h('button', 'pb', icon('skip-forward')), t('w.a.skip'));
     dial.append(time);
-    box.append(dial, phase, count, h('div', 'pomo-btns', reset, play, skip));
+    box.append(h('div', 'timer-layout', dial, phase, count, h('div', 'pomo-btns', reset, play, skip)));
     let svg = null;
     const total = () => plan[st.step].ms;
     const remaining = () => (st.endsAt ? Math.max(0, st.endsAt - Date.now()) : st.left);
     /** Moves to the next step; returns true when the last round of the sequence is over (the timer then stops). */
     const advance = (manual) => {
-      if (plan[st.step].kind === 'focus' && !manual) st.count++;
+      if (plan[st.step].kind === 'focus' && !manual) {
+        st.count++;
+        // for the Focus history widget: the day the step ended, so one across midnight, or one that ended while the panel
+        // was closed, counts on the day it finished
+        if (focusHistoryShown()) addFocusMinutes(st.endsAt || Date.now(), plan[st.step].ms / 60_000);
+      }
       st.step++;
       if (st.step >= plan.length) { st.step = 0; st.round = (st.round || 0) + 1; }
       st.left = total();
@@ -1502,11 +1778,12 @@ W.pomodoro = {
       if (st.endsAt && remaining() <= 0) {
         const was = plan[st.step].kind;
         const finished = advance(false);
+        alarmWake();
         buzz(finished ? '0,200,120,200,120,200,120,600' : '0,200,120,200,120,400');
         if (o.sound === true) chime(o.soundVolume, finished);
         const next = plan[st.step].kind;
-        toast(finished ? 'Sequence finished, well done'
-          : next === 'long' ? 'Time for a long break' : next === 'break' ? 'Time for a break'
+        toast(finished ? tp('Sequence finished, well done')
+          : next === 'long' ? tp('Time for a long break') : next === 'break' ? tp('Time for a break')
             : was === 'focus' ? tp('Next focus session') : tp('Back to focus'), 'ok', '🍅 Pomodoro', 5);
       }
       const left = remaining();
@@ -1520,8 +1797,8 @@ W.pomodoro = {
       time.textContent = fmtTime(left + 999);
       phase.textContent = label();
       const tomatoes = st.count ? '🍅'.repeat(Math.min(st.count, 6)) + (st.count > 6 ? ` ×${st.count}` : '') : t('w.noSessionsToday');
-      count.replaceChildren(rich(custom.bad ? `Sequence not understood: "${custom.bad}"`
-        : rounds > 1 ? `Round ${(st.round || 0) + 1}/${rounds} · ${tomatoes}` : tomatoes));
+      count.replaceChildren(rich(custom.bad ? tpv('Sequence not understood: "{seq}"', { seq: custom.bad })
+        : rounds > 1 ? tpv('Round {n}/{total}', { n: (st.round || 0) + 1, total: rounds }) + ` · ${tomatoes}` : tomatoes));
       // the tomato icons are decorative (aria-hidden), so say the count in words for screen readers
       if (st.count && !custom.bad) count.append(h('span', 'sr-only', ' ' + t('w.a.sessionsToday', { n: st.count })));
       play.replaceChildren(icon(st.endsAt ? 'pause' : 'play'));
@@ -1543,7 +1820,110 @@ W.pomodoro = {
       st.endsAt = null; st.left = total(); save(); render();
     });
     skip.addEventListener('click', () => { haptic(); advance(true); render(); });
-    return { update: render };
+    return {
+      update: render,
+      destroy() {
+        // the widget's own key gets the shared state, so a widget that stays after a rebuild doesn't bring back an older one
+        store.set(key, st);
+        if (--shared.owners <= 0 && POMO.get(sig) === shared) POMO.delete(sig);
+      },
+    };
+  },
+};
+
+W.focushistory = {
+  needs: ['tick'],
+  create(box) {
+    const total = h('span', 'fh-total'), line = h('div', 'fh-line'), plot = h('div', 'fh-plot'), days = h('div', 'fh-days');
+    const guide = h('div', 'fh-guide'), tip = h('div', 'fh-tip');
+    guide.hidden = tip.hidden = true;
+    line.setAttribute('role', 'img');
+    line.append(plot, guide, tip);
+    box.append(h('div', 'w-title', h('span', 'fh-name', t('w.focusHistTitle')), total), line, days);
+    let shown = '', week = [], mins = [], sel = -1, timer = null;
+    const weekday = (d) => new Intl.DateTimeFormat(LOCALE, { weekday: 'short' }).format(d);
+    /** Marks one day with a line through its point and its minutes on top; -1 clears the mark. */
+    const select = (i) => {
+      sel = i;
+      guide.hidden = tip.hidden = i < 0;
+      [...days.children].forEach((s, j) => { s.classList.toggle('sel', j === i); s.setAttribute('aria-pressed', String(j === i)); });
+      if (i < 0) return;
+      const x = ((i + 0.5) / 7) * 100;
+      guide.style.left = `${x}%`;
+      tip.style.left = `clamp(48px, ${x}%, calc(100% - 48px))`; // the label stays inside the card at either end
+      tip.textContent = `${weekday(week[i])} · ${t('w.focusMin', { n: mins[i] })}`;
+    };
+    // a tap or a hold on the line or a weekday shows that day; a hold keeps it while the finger stays, and it clears a
+    // moment after the finger lifts. A second tap on the same day closes it. A finger that moves is a swipe: nothing is
+    // marked and nothing is prevented, so the page still turns.
+    let down = null, holdTimer = null;
+    const release = () => { clearTimeout(timer); timer = setTimeout(() => select(-1), 4000); };
+    const end = (e) => {
+      if (!down) return;
+      const p = down;
+      down = null;
+      clearTimeout(holdTimer);
+      document.removeEventListener('pointermove', move);
+      if (e.type === 'pointercancel') { if (p.held) select(-1); return; } // the browser took the touch for a swipe
+      if (!p.held) { if (p.i === sel) { clearTimeout(timer); select(-1); return; } haptic(); select(p.i); }
+      release();
+    };
+    const move = (e) => {
+      if (down && Math.hypot(e.clientX - down.x, e.clientY - down.y) > 10) {
+        if (down.held) select(-1);
+        down = null;
+        clearTimeout(holdTimer);
+        document.removeEventListener('pointermove', move);
+      }
+    };
+    const press = (e) => {
+      const r = line.getBoundingClientRect();
+      const i = Math.min(6, Math.max(0, Math.floor(((e.clientX - r.left) / r.width) * 7)));
+      down = { x: e.clientX, y: e.clientY, i, held: false };
+      clearTimeout(holdTimer);
+      holdTimer = setTimeout(() => { if (down) { down.held = true; clearTimeout(timer); haptic(); select(i); } }, 250);
+      document.addEventListener('pointermove', move);
+      document.addEventListener('pointerup', end, { once: true });
+      document.addEventListener('pointercancel', end, { once: true });
+    };
+    line.addEventListener('pointerdown', press);
+    days.addEventListener('pointerdown', press);
+    // a keyboard (Enter or Space on a weekday) does what a tap does; a finger's click is handled on pointerdown above
+    days.addEventListener('click', (e) => {
+      const b = e.target.closest('button');
+      if (!b || e.detail !== 0) return;
+      const i = [...days.children].indexOf(b);
+      if (i === sel) { clearTimeout(timer); select(-1); } else { select(i); release(); }
+    });
+    return {
+      update() {
+        week = lastWeek();
+        const keys = week.map(dayKey), hist = keys[6] === shown.slice(0, 10) ? store.get(FOCUS_KEY, {}) || {} : focusWeek();
+        // today also shows the focus step that is still going
+        const live = liveFocusMinutes();
+        mins = keys.map((k, i) => Math.round((+hist[k] || 0) + (i === 6 ? live : 0)));
+        const sig = keys[6] + '|' + mins.join(',') + '|' + LOCALE;
+        if (sig === shown) return;
+        shown = sig;
+        // 0 at the bottom, so a quiet week stays low; each point sits above its weekday, today last with a dot
+        const max = Math.max(...mins, 1);
+        const pts = mins.map((m, i) => [r1(((i + 0.5) / 7) * 100), r1(37 - (m / max) * 34)]);
+        // numbers only, as with ringSvg; vector-effect keeps the line and the dot round when the box is stretched
+        plot.innerHTML = '<svg viewBox="0 0 100 40" preserveAspectRatio="none" aria-hidden="true">'
+          + `<polyline points="${pts.map((p) => p.join(',')).join(' ')}" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>`
+          + `<path d="M${pts[6][0]} ${pts[6][1]}h0" stroke="currentColor" stroke-width="8" stroke-linecap="round" vector-effect="non-scaling-stroke"/></svg>`;
+        line.dataset.minutes = mins.join(',');
+        line.setAttribute('aria-label', t('w.a.focusWeek', { list: week.map((d, i) => `${weekday(d)} ${mins[i]}`).join(', ') }));
+        days.replaceChildren(...week.map((d, i) => {
+          const b = h('button', i === 6 ? 'today' : null, weekday(d));
+          b.type = 'button';
+          b.setAttribute('aria-label', `${weekday(d)} · ${t('w.focusMin', { n: mins[i] })}`);
+          return b;
+        }));
+        total.textContent = t('w.focusMin', { n: mins.reduce((a, b) => a + b, 0) });
+        select(sel); // a marked day keeps its mark, with the new minutes
+      },
+    };
   },
 };
 
@@ -1597,7 +1977,19 @@ W.note = {
       if (!$('overview').hidden) return;
       haptic();
       const wrap = h('div', 'note-edit');
-      wrap.onclick = (e) => { if (e.target === wrap) wrap.remove(); };
+      // where the browser makes the visible area shorter for the keyboard, the editor stays inside it
+      const vv = window.visualViewport;
+      const fit = () => {
+        if (!wrap.isConnected) { vv.removeEventListener('resize', fit); return; } // removed some other way
+        wrap.style.top = vv.offsetTop + 'px';
+        wrap.style.height = vv.height + 'px';
+        wrap.style.bottom = 'auto';
+      };
+      vv?.addEventListener('resize', fit);
+      // every way out closes through here, so no resize listener outlives the editor
+      const close = () => { vv?.removeEventListener('resize', fit); wrap.remove(); };
+      wrap.close = close; // Escape and Back (main.js) close through it too
+      wrap.onclick = (e) => { if (e.target === wrap) close(); };
       const card = h('div', 'note-card');
       const ta = document.createElement('textarea');
       ta.className = 'note-ta';
@@ -1608,7 +2000,7 @@ W.note = {
       ta.rows = 6;
       const row = h('div', 'note-actions');
       const cancel = h('button', 'btn sm', t('w.note.cancel'));
-      cancel.onclick = () => wrap.remove();
+      cancel.onclick = () => close();
       const save = h('button', 'btn primary sm', t('w.note.save'));
       save.onclick = async () => {
         const submitted = ta.value;
@@ -1631,7 +2023,7 @@ W.note = {
           paint();
           // a refresh while the editor was open rebuilt the page under it: draw the new widget from the updated config
           if (!box.isConnected) buildLayout();
-          wrap.remove();
+          close();
         } catch (error) {
           if (error?.status === 409) {
             // a save that timed out may have been stored: then this conflict is our own, so save again on top of it
@@ -1647,7 +2039,7 @@ W.note = {
                 return save.onclick();
               }
             }
-            wrap.remove();
+            close();
             toast(t('w.note.changed'));
             return;
           }
@@ -1760,19 +2152,19 @@ W.push = {
   needs: ['push', 'tick'],
   create(box, { o }) {
     const key = o.key || '';
-    let lastAt = -1;
+    let shown; // the item drawn last, null for "no data yet"; two values can share a millisecond, so not its time
     const render = () => {
-      const item = D.push[key];
+      const item = Object.prototype.hasOwnProperty.call(D.push, key) ? D.push[key] : null; // not Object.prototype for "__proto__"
       if (!item) {
-        if (lastAt === 0) return;
-        lastAt = 0;
+        if (shown === null) return;
+        shown = null;
         box.style.removeProperty('--c');
         box.replaceChildren(h('div', 'w-title', o.title || key), h('div', 'push-empty', t('w.noDataYet'), h('code', null, `POST /api/push/${key}`)));
         return;
       }
       const ageEl = box.querySelector('.push-age');
-      if (item.at === lastAt) { if (ageEl) ageEl.textContent = ago(item.at); return; }
-      lastAt = item.at;
+      if (item === shown) { if (ageEl) ageEl.textContent = ago(item.at); return; }
+      shown = item;
       const v = pushView(item);
       const lvl = levelOf(v);
       const c = v.color || LEVEL_COLOR[lvl] || '';
@@ -1812,6 +2204,166 @@ W.push = {
       box.replaceChildren(title, body);
     };
     return { update: render };
+  },
+};
+
+// MQTT: the connection's state from /api/mqtt/status (only a kind of error: the phone never gets the broker, the user name or a
+// topic), the values of the keys it lists, read from the pushed values as a Pushed value widget reads them, and, with its
+// control option on (off by default), the actions it lists: buttons, toggles and sliders defined in Settings › General ›
+// MQTT › Actions. The phone sends an action's id, and for a slider a number; the topic and the message stay on the computer.
+const MQTT_ERR = (kind) => 's.mqtt.err.' + (['dns', 'refused', 'timeout'].includes(kind) ? 'network' : ['tls', 'auth', 'config'].includes(kind) ? kind : 'other');
+const MQTT_ARM_MS = 4000;
+// the agent's refusals by their code, in the panel's language (the agent's own English words when the code is not known)
+const MQTT_REFUSED = {
+  'not-allowed': () => tp('This widget may not send this action.'),
+  'not-connected': () => tp('MQTT is not connected.'),
+  'state-unknown': () => tp('The state of this toggle is not known yet.'),
+  rate: () => tp('Too many taps. Try again in a moment.'),
+  refused: () => tp('The broker did not take the message.'),
+  value: () => t('panel.valueRefused'),
+};
+// whether a pushed value is on, as the agent reads it for a toggle (Shortcuts.PushIsOn); null while there is none
+const mqttOn = (item) => {
+  if (!item) return null;
+  let d = item.data;
+  if (d && typeof d === 'object' && !Array.isArray(d) && 'value' in d) d = d.value;
+  if (d === true) return true;
+  if (typeof d === 'number') return d !== 0;
+  if (typeof d === 'string') return d.length > 0 && !['0', 'false', 'off', 'no'].includes(d.toLowerCase());
+  return false;
+};
+W.mqtt = {
+  needs: ['push', 'tick'],
+  create(box, { o, page, w }) {
+    // the subscriptions allow 32 keys, and a key is what a subscription row names
+    const keys = [...new Set(String(o.keys || '').split(',').map((k) => k.trim()).filter(Boolean))].slice(0, 32);
+    const actionIds = [...new Set(String(o.actions || '').split(',').map((k) => k.trim()).filter(Boolean))].slice(0, 32);
+    let status = null, failed = false, lastKey = '';
+    const load = async () => {
+      try { status = await api('/mqtt/status'); failed = false; return true; } catch (_) { failed = true; return false; }
+    };
+    // a failed request wins over an answer kept from before: the agent may be gone, so its last state no longer holds
+    // (the values stay: they are the push store's, and the next answer brings the state back)
+    const stateText = () => {
+      if (failed) return t('w.offline');
+      if (!status) return t('w.loading');
+      if (status.state === 'connected') return t('s.cd.connected');
+      if (status.state === 'connecting') return t('panel.connecting');
+      if (status.state === 'error') return t(MQTT_ERR(status.errorKind));
+      return tp('Turn on MQTT in Settings › General › MQTT.');
+    };
+    // the parts that are drawn anew when something changes; the actions are built once and only updated, so a redraw
+    // never ends a drag on a slider or forgets a tap waiting for its second
+    const title = h('div', 'w-title'), state = h('div', 'mq-state'), body = h('div', 'mq-body'), acts = h('div', 'mq-acts');
+    box.append(title, state, body, acts);
+
+    // ---- actions: only with the widget's control option on, and only those the agent sent for it (cfg.mqttActions)
+    let armed = null, armTimer = 0, actsKey = null;
+    const busy = new Set(), parts = new Map();
+    const disarm = () => { clearTimeout(armTimer); armed = null; refresh(); };
+    const arm = (id) => { clearTimeout(armTimer); armed = id; armTimer = setTimeout(disarm, MQTT_ARM_MS); refresh(); };
+    const send = async (a, value) => {
+      haptic();
+      clearTimeout(armTimer); armed = null;
+      busy.add(a.id); refresh();
+      try {
+        // the agent checks this widget (and this phone's pages), not any other one that lists the action
+        const q = '?widget=' + encodeURIComponent(`${page.id}/${w.id}`) + (value == null ? '' : '&value=' + encodeURIComponent(String(+(+value).toFixed(12))));
+        const r = await fetch(`${API}/mqtt/action/${encodeURIComponent(a.id)}${q}`, { method: 'POST', cache: 'no-store', headers: PANEL_HEADERS });
+        if (!r.ok) { const j = await r.json().catch(() => ({})); toast(MQTT_REFUSED[j.code]?.() || j.error || tp('Could not send it'), 'err'); }
+      } catch (_) { toast(t('panel.pcNoAnswer'), 'err'); }
+      busy.delete(a.id); refresh();
+    };
+    // a tap that may need a second one: "ask first" (on by default) arms the action, and a second tap within 4 s sends it
+    const tap = (a, value) => { if (busy.has(a.id)) return; if (a.askFirst !== false && armed !== a.id) { arm(a.id); return; } send(a, value); };
+    const build = (defs) => {
+      parts.clear();
+      acts.replaceChildren(...defs.map((a) => {
+        if (a.kind === 'slider') {
+          const r = a.range || { min: 0, max: 100, step: 1 };
+          // as many decimals as the lowest value or the step has: a 0.01 step shows 0.04, not 0, and a 0.25 minimum with a
+          // 0.5 step shows 1.25, not 1.3 (what is shown is what is sent)
+          const decimalsOf = (x) => Math.min(6, (String(x).split('.')[1] || '').length);
+          const decimals = Math.max(decimalsOf(r.min), decimalsOf(r.step));
+          const shown = (x) => x.toFixed(decimals);
+          const input = h('input', 'mq-range');
+          Object.assign(input, { type: 'range', min: r.min, max: r.max, step: r.step });
+          input.setAttribute('aria-label', a.name);
+          const val = h('b', 'mq-sv'), go = h('button', 'mq-go');
+          const row = h('div', 'mq-slider', h('span', 'mq-an', a.name), input, val, go);
+          const p = { row, input, val, go, dragging: false, pending: null, shown };
+          input.addEventListener('pointerdown', () => { p.dragging = true; });
+          // a tap that does not move the thumb fires no change: the slider follows its state again when the finger lifts
+          for (const end of ['pointerup', 'pointercancel']) input.addEventListener(end, () => { p.dragging = false; });
+          input.addEventListener('input', () => { val.textContent = shown(+input.value); });
+          input.addEventListener('change', () => {
+            p.dragging = false;
+            if (a.askFirst !== false) { p.pending = +input.value; arm(a.id); } else send(a, +input.value);
+          });
+          go.addEventListener('click', () => { if (armed === a.id && p.pending != null) send(a, p.pending); });
+          parts.set(a.id, p);
+          return row;
+        }
+        const btn = h('button', 'mq-btn ' + (a.kind === 'toggle' ? 'toggle' : 'button'), h('span', 'mq-an', a.name), h('span', 'mq-as'));
+        btn.addEventListener('click', () => tap(a));
+        parts.set(a.id, { row: btn });
+        return btn;
+      }));
+    };
+    const refresh = () => {
+      const all = o.control === true && Array.isArray(cfg?.mqttActions) ? cfg.mqttActions : [];
+      const byId = new Map(all.map((a) => [a.id, a]));
+      const defs = actionIds.map((id) => byId.get(id)).filter(Boolean);
+      const key = JSON.stringify(defs);
+      if (key !== actsKey) { actsKey = key; build(defs); }
+      acts.hidden = !defs.length;
+      for (const a of defs) {
+        const p = parts.get(a.id);
+        const item = a.stateKey && Object.prototype.hasOwnProperty.call(D.push, a.stateKey) ? D.push[a.stateKey] : null;
+        p.row.classList.toggle('armed', armed === a.id);
+        p.row.classList.toggle('busy', busy.has(a.id));
+        if (a.kind === 'slider') {
+          // the stored value shows where the slider stands, unless a finger is on it or a value waits to be sent
+          const num = item ? +pushView(item).value : NaN;
+          if (!p.dragging && armed !== a.id && Number.isFinite(num)) p.input.value = num;
+          if (armed !== a.id) p.pending = null;
+          p.val.textContent = p.shown(+p.input.value);
+          p.go.hidden = armed !== a.id;
+          p.go.textContent = tpv('Send {value}', { value: p.shown(p.pending ?? +p.input.value) });
+          continue;
+        }
+        const on = a.kind === 'toggle' ? mqttOn(item) : null;
+        p.row.classList.toggle('on', on === true);
+        p.row.querySelector('.mq-as').textContent = armed === a.id ? tp('Tap again to send') : a.kind === 'toggle' ? (on == null ? '—' : fmtValue(on)) : '';
+      }
+    };
+
+    const render = () => {
+      refresh();
+      const items = keys.map((k) => [k, Object.prototype.hasOwnProperty.call(D.push, k) ? D.push[k] : null]); // not Object.prototype for "__proto__"
+      const at = status?.lastMessageAt;
+      const key = JSON.stringify([status, failed, at ? ago(at) : '', items.map(([k, it]) => [k, it ? [it.at, ago(it.at)] : null]), box.clientHeight]);
+      if (key === lastKey) return;
+      lastKey = key;
+      const rows = items.map(([k, it]) => {
+        if (!it) return h('div', 'mq-row none', h('span', 'mq-k', k), h('span', 'mq-v', t('w.noDataYet')), h('span', 'mq-age'));
+        const v = pushView(it), unit = v.unit ?? '';
+        const row = h('div', 'mq-row', h('span', 'mq-k', v.title || k), h('b', 'mq-v', String(v.value === undefined && Array.isArray(v.items) ? v.items.map((x) => (x && typeof x === 'object' ? JSON.stringify(x) : fmtValue(x))).join(', ') : fmtValue(v.value)).slice(0, 200), unit ? h('small', null, unit) : null), h('span', 'mq-age', ago(it.at)));
+        const c = v.color || LEVEL_COLOR[levelOf(v)];
+        if (c) row.style.setProperty('--c', c);
+        return row;
+      });
+      title.replaceChildren(o.title || 'MQTT', h('span', 'w-sub mq-last', tp('Last message') + ' ' + (at ? ago(at) : '—')));
+      state.className = 'mq-state ' + (failed ? 'error' : status ? status.state : 'connecting');
+      state.replaceChildren(h('span', 'mq-dot'), h('span', 'mq-text', stateText()));
+      // the list is drawn anew: a list scrolled down to later keys stays where it was
+      const top = body.querySelector('.mq-list')?.scrollTop || 0;
+      body.replaceChildren(...(rows.length ? [h('div', 'mq-list', ...rows)] : []));
+      const list = body.querySelector('.mq-list');
+      if (list) list.scrollTop = top;
+    };
+    const tick = every(5000, async () => { const ok = await load(); render(); return ok; }, 15_000);
+    return { update: () => { tick(); render(); }, destroy() { clearTimeout(armTimer); } };
   },
 };
 

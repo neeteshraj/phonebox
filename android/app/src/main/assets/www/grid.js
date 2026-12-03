@@ -56,3 +56,46 @@ export function placeWidget(w, cols, rows) {
 export function widgetsOnGrid(widgets, cols, rows) {
   return (widgets || []).filter((w) => placeWidget(w, cols, rows));
 }
+
+// Upright: the same widgets packed in reading order. Cells stay about as square as landscape ones. A widget wider
+// than the upright columns keeps its area: it gets as narrow as the columns and correspondingly taller (12 × 4 on
+// six columns becomes 6 × 8), so a page drawn for 12 × 6 fills the upright screen instead of its top half.
+// A phone uses 6 columns; a tablet with More rows uses 12, so more widgets sit next to each other.
+// The rows grow to fit.
+export function portraitSize(w, cols) {
+  const ww = Math.max(1, w?.w ?? 1), hh = Math.max(1, w?.h ?? 1);
+  if (ww <= cols) return { w: ww, h: hh };
+  return { w: cols, h: Math.ceil((ww * hh) / cols) };
+}
+
+export function portraitLayout(widgets, cols = 6) {
+  const occ = [], pos = new Map();
+  const free = (x, y, w, h) => { for (let r = y; r < y + h; r++) for (let c = x; c < x + w; c++) if (occ[r]?.[c]) return false; return true; };
+  const take = (x, y, w, h) => { for (let r = y; r < y + h; r++) { occ[r] = occ[r] || []; for (let c = x; c < x + w; c++) occ[r][c] = true; } };
+  for (const w of [...widgets].sort((a, b) => a.y - b.y || a.x - b.x)) {
+    const { w: ww, h: hh } = portraitSize(w, cols);
+    search: for (let y = 0; y < 200; y++) for (let x = 0; x + ww <= cols; x++) if (free(x, y, ww, hh)) { take(x, y, ww, hh); pos.set(w, { x, y, w: ww, h: hh }); break search; }
+  }
+  return { pos, rows: Math.max(12, occ.length) };
+}
+
+/** The grid of a page arranged for upright in the editor; the agent's Catalog.UprightCols / UprightRows match it. */
+export const UPRIGHT_COLS = 6;
+export const UPRIGHT_ROWS = 12;
+
+/** Where a widget sits on a page's own upright layout, or null when it is left off it (or its place is unusable). */
+export function uprightPlace(w) {
+  const u = w?.upright;
+  if (!u || typeof u !== 'object') return null;
+  const n = (v, min, max) => Math.min(max, Math.max(min, Math.round(Number(v))));
+  if (![u.x, u.y, u.w, u.h].every((v) => Number.isFinite(Number(v)))) return null;
+  const ww = n(u.w, 1, UPRIGHT_COLS), hh = n(u.h, 1, UPRIGHT_ROWS);
+  return { x: n(u.x, 0, UPRIGHT_COLS - ww), y: n(u.y, 0, UPRIGHT_ROWS - hh), w: ww, h: hh };
+}
+
+/** Older configs without the flag include the widget in landscape. */
+export const landscapePlace = (widget) => widget?.landscapeHidden === true ? null : widget;
+
+/** Legacy pages with missing upright places still use automatic packing. */
+export const hasUprightLayout = (page, knownWidget) => page?.upright === true
+  && (page.widgets || []).some((w) => knownWidget(w) && uprightPlace(w));
